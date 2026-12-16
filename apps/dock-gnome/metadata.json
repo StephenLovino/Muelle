@@ -1,0 +1,7 @@
+{
+  "uuid": "muelle-linux@stephenlovino.github.com",
+  "name": "Muelle",
+  "description": "macOS-style dock for GNOME: a glass strip with elastic magnification and pinned apps.",
+  "shell-version": ["46"],
+  "url": "https://github.com/StephenLovino/Muelle"
+}

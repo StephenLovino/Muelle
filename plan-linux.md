@@ -1093,6 +1093,46 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 
 ---
 
+### GNOME Shell extension port (Tier 3, pulled forward) — 2026-12-16
+
+**Done**
+
+- `apps/dock-gnome`: the §4.3 **option B** dock, re-implemented in GJS/St for
+  GNOME 46 (Zorin OS 18.2). The model is a line-by-line port of the Rust
+  side: the seed candidate list and cap (`app_config.rs`), the resting layout
+  metrics and spring/magnification wiring (`scene.rs`, `SPRING_OMEGA` 30),
+  `muelle-core::magnify` (elastic band, falloff integral, symmetric end
+  expansion) and `muelle-core::spring` (critically damped, exact solution),
+  and the `draw.rs` dark-glass palette (rgba(30,30,35,0.72), white 18% border,
+  radius min(h/4, 24) = 16px). Placement follows dash-to-dock's proven
+  pattern: `Main.layoutManager.addChrome` with `affectsStruts`, monitor
+  (not work-area) coordinates to avoid the strut feedback loop, re-add on
+  `monitors-changed`.
+- Math verified against the Rust test fixtures with a scratch Node harness
+  (11 checks: settle, no overshoot, rest == slots, hover growth + hit-test,
+  leave settles, symmetric expansion, edge-cursor magnitude) — all pass.
+- `scripts/linux/install-gnome-extension.sh` copies the extension into
+  `~/.local/share/gnome-shell/extensions/`.
+- Live-verified without disturbing the running session: `gnome-shell --nested
+  --no-x11` under `dbus-run-session` (private bus; dconf still serves the
+  user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
+  apps` — the same nine `dock-linux` seeds — then `dock placed on monitor 0`,
+  with no extension-tagged JS errors.
+- API facts found by live testing (gjs 1.80 / GLib 2.80 / mutter 46.2):
+  `Gio.AppInfo.get_id()` carries the `.desktop` suffix (normalize before
+  matching the bare-id seed list); `get_gicon` is not bound in gjs 1.80 —
+  use `get_icon()`; LayoutManager's signal is `monitors-changed`; the C
+  `gnome-extensions` tool queries the running shell, so directories added
+  after login are invisible to `enable` until re-login (set the uuid in
+  `org.gnome.shell enabled-extensions` directly for the next login).
+
+**Deviations** (per §20 rules): pins seed only — `config.json` is not read
+yet (no TOML parser in the extension); primary monitor only; the chrome actor
+carries the magnification headroom, so the reserved strip is ~82px vs the
+Rust exclusive zone of 57px; no running-app indicators (Phase 2 parity);
+dark glass only; `shell-version` pinned to `["46"]` (risk R4: per-release
+updates).
+
 ## 21. Glossary
 
 | Term | Meaning |
@@ -1128,3 +1168,4 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 - systemd desktop environment integration (app scopes): https://systemd.io/DESKTOP_ENVIRONMENTS/
 - smithay-client-toolkit: https://github.com/Smithay/client-toolkit
 - Tauri on Linux (prerequisites and bundling): https://v2.tauri.app/
+

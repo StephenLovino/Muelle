@@ -1,0 +1,9 @@
+/* Muelle glass strip: the dark palette of apps/dock-linux/src/draw.rs
+ * (`palette(dark = true)`), with the same corner radius rule
+ * (min(height * 0.25, 24) = 16px at the 66px strip height). */
+
+.muelle-glass {
+    background-color: rgba(30, 30, 35, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 16px;
+}
