@@ -165,7 +165,9 @@ function magnify(restRects, restWidth, cursor, amount) {
 
 var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
     _init(apps, monitorIndex) {
-        super._init();
+        // reactive: without it the actor receives no pointer events at all
+        // (no clicks, no hover). track_hover: enter/leave drive the magnifier.
+        super._init({ reactive: true, track_hover: true });
         this._apps = apps;
         this._monitorIndex = monitorIndex;
 
@@ -276,16 +278,20 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
         const app = this._apps[index];
         if (!app)
             return;
+        // Shell.AppInfo.open_new_window(-1) is what the GNOME dash itself
+        // calls: launches when the app is stopped, activates the newest
+        // window when it is already running.
         try {
             if (app.shellApp) {
-                app.shellApp.launch(this._monitorIndex, -1, Shell.AppLaunchGpu.DEFAULT);
+                app.shellApp.open_new_window(-1);
                 return;
             }
         } catch (e) {
             logError(e, `muelle: shell launch failed for ${app.id}`);
         }
+        // Fallback: GLib 2.80 g_app_info_launch(files, context|null).
         try {
-            app.appInfo.launch([], global.workspace_manager.get_active_workspace());
+            app.appInfo.launch([], null);
         } catch (e) {
             logError(e, `muelle: launch failed for ${app.id}`);
         }
