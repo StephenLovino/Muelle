@@ -67,38 +67,30 @@ pub fn current(theme: Option<&str>) -> IconTheme {
 pub fn build(search: &[PathBuf], name: &str) -> IconTheme {
     let mut chain: Vec<ThemeDir> = Vec::new();
     let mut queue = vec![name.to_owned()];
-    let mut hicolor_added = false;
     while let Some(theme_name) = queue.first().cloned() {
         queue.remove(0);
-        if chain.iter().any(|dir: &ThemeDir| dir.name == theme_name) {
-            continue;
-        }
-        let path = search
-            .iter()
-            .map(|dir| dir.join(&theme_name))
-            .find(|path| path.is_dir());
-        let Some(path) = path else {
-            // Unknown themes fall through to hicolor, which must exist.
-            if theme_name == "hicolor" {
-                hicolor_added = true;
+        // Every search root carrying the theme joins the chain; lookup order
+        // then prefers earlier roots, so a user folder shadows the system one.
+        for root in search {
+            let path = root.join(&theme_name);
+            if !path.is_dir() || chain.iter().any(|dir| dir.path == path) {
+                continue;
             }
-            continue;
-        };
-        let inherits = index_inherits(&path);
-        let sizes = index_sizes(&path);
-        chain.push(ThemeDir {
-            name: theme_name.clone(),
-            path,
-            sizes,
-        });
-        queue.extend(inherits);
+            let inherits = index_inherits(&path);
+            let sizes = index_sizes(&path);
+            chain.push(ThemeDir {
+                name: theme_name.clone(),
+                path,
+                sizes,
+            });
+            queue.extend(inherits);
+        }
     }
-    if !hicolor_added {
-        let hicolor = search
-            .iter()
-            .map(|dir| dir.join("hicolor"))
-            .find(|path| path.is_dir());
-        if let Some(path) = hicolor {
+    // hicolor is the specification's last resort: append any root that the
+    // Inherits chain did not already reach.
+    for root in search {
+        let path = root.join("hicolor");
+        if path.is_dir() && !chain.iter().any(|dir| dir.path == path) {
             let sizes = index_sizes(&path);
             chain.push(ThemeDir {
                 name: "hicolor".to_owned(),
@@ -130,9 +122,17 @@ impl IconTheme {
         };
         for theme in &self.chain {
             for size_dir in ordered_sizes(&theme.sizes, size) {
-                for context in CONTEXTS {
-                    if let Some(file) = candidates(&theme.path.join(&size_dir).join(context), name)
-                    {
+                // `Directories=` entries are either bare size folders (the
+                // fixture layout) or `size/context` paths (what shipped themes
+                // like Zorin write); the latter are already complete.
+                let base = theme.path.join(&size_dir);
+                let dirs: Vec<PathBuf> = if size_dir.contains('/') {
+                    vec![base]
+                } else {
+                    CONTEXTS.iter().map(|ctx| base.join(ctx)).collect()
+                };
+                for dir in dirs {
+                    if let Some(file) = candidates(&dir, name) {
                         return Some(file);
                     }
                 }
@@ -210,10 +210,13 @@ fn candidates(dir: &Path, name: &str) -> Option<IconFile> {
 /// then smaller descending, `scalable` always last.
 fn ordered_sizes(sizes: &[String], want: u32) -> Vec<String> {
     let parse = |size: &str| -> Option<(u32, bool)> {
-        if size == "scalable" {
+        // Entries may carry a context suffix ("48x48/apps"); the size is the
+        // part before the slash.
+        let (head, _) = size.split_once('/').unwrap_or((size, ""));
+        if head == "scalable" {
             return Some((u32::MAX, true));
         }
-        let (side, _) = size.split_once('x')?;
+        let (side, _) = head.split_once('x')?;
         Some((side.parse().ok()?, false))
     };
     let mut scored: Vec<(u32, bool, String)> = sizes
@@ -299,8 +302,10 @@ fn index_sizes(theme_dir: &Path) -> Vec<String> {
             .filter_map(|line| line.trim().strip_prefix("Directories="))
             .next()
         {
+            // Shipped themes separate `Directories=` with commas; the
+            // specification example and some fixtures use semicolons.
             let sizes: Vec<String> = value
-                .split(';')
+                .split([';', ','])
                 .map(str::trim)
                 .filter(|size| !size.is_empty())
                 .map(str::to_owned)
