@@ -1121,11 +1121,17 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   leave settles, symmetric expansion, edge-cursor magnitude) — all pass.
 - `scripts/linux/install-gnome-extension.sh` copies the extension into
   `~/.local/share/gnome-shell/extensions/`.
+- Phase 3 parity added: running-app indicator dots (scene.rs metrics — 4px,
+  2px margin, dark-theme rgba(255,255,255,215)), Windows click semantics from
+  `app.rs` (focused window minimizes, running app re-activates, cold launch
+  bounces 2 hops/550ms while starting), hover name label on `Main.uiGroup`,
+  and `showIndicators`/`showLabels` prefs switches.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
   apps` — the same nine `dock-linux` seeds — then `dock placed on monitor 0`,
-  with no extension-tagged JS errors.
+  with no extension-tagged JS errors. Indicator polling ran ~12s over 9 apps
+  clean; `Meta.Window.minimize` probed present in mutter 46.
 - API facts found by live testing (gjs 1.80 / GLib 2.80 / mutter 46.2):
   `Gio.AppInfo.get_id()` carries the `.desktop` suffix (normalize before
   matching the bare-id seed list); `get_gicon` is not bound in gjs 1.80 —
@@ -1137,9 +1143,11 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 **Deviations** (per §20 rules): pins seed only — `config.json` is not read
 yet (no TOML parser in the extension); primary monitor only; the chrome actor
 carries the magnification headroom, so the reserved strip is ~82px vs the
-Rust exclusive zone of 57px; no running-app indicators (Phase 2 parity);
-dark glass only; `shell-version` pinned to `["46"]` (risk R4: per-release
-updates).
+Rust exclusive zone of 57px; indicators watch mutter `window-created`/
+`window-closed` + a 1s poll rather than a `WindowTracker` singleton
+(`ui/windowTracker.js` does not exist in GNOME 46's gresource — it landed in
+a later release); dark glass only; `shell-version` pinned to `["46"]` (risk
+R4: per-release updates).
 
 ## 21. Glossary
 
