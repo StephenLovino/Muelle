@@ -61,6 +61,7 @@ const SEED_LIMIT = 10;
 const DEFAULTS = {
     magnify: true, range: 144, stiffness: 16,
     iconSize: 48, magnifiedSize: 64, density: 'normal',
+    showIndicators: true, showLabels: true,
 };
 const DENSITIES = ['compact', 'normal', 'spacious'];
 const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
@@ -98,6 +99,10 @@ function loadConfig() {
         density: DENSITIES.includes(raw.density) ? raw.density : DEFAULTS.density,
         magnifiedSize: clampInt(raw.magnifiedSize, iconSize, MAGNIFIED_SIZE_MAX,
                                 DEFAULTS.magnifiedSize),
+        showIndicators: typeof raw.showIndicators === 'boolean'
+            ? raw.showIndicators : DEFAULTS.showIndicators,
+        showLabels: typeof raw.showLabels === 'boolean'
+            ? raw.showLabels : DEFAULTS.showLabels,
     };
 }
 
@@ -226,6 +231,30 @@ export default class MuellePreferences extends ExtensionPreferences {
             save();
         });
         behavior.add(magnifyRow);
+
+        // muelle-config show_indicators (default true) and the Windows
+        // hover-label behaviour (WindowPreviews::Never).
+        const indicatorsRow = new Adw.SwitchRow({
+            title: 'Show running indicators',
+            subtitle: 'A dot under every app that is running.',
+        });
+        indicatorsRow.set_active(cfg.showIndicators);
+        indicatorsRow.connect('notify::active', () => {
+            cfg.showIndicators = indicatorsRow.get_active();
+            save();
+        });
+        behavior.add(indicatorsRow);
+
+        const labelsRow = new Adw.SwitchRow({
+            title: 'Show app name on hover',
+            subtitle: 'The name label above the icon under the cursor.',
+        });
+        labelsRow.set_active(cfg.showLabels);
+        labelsRow.connect('notify::active', () => {
+            cfg.showLabels = labelsRow.get_active();
+            save();
+        });
+        behavior.add(labelsRow);
 
         const motion = new Adw.PreferencesGroup({
             title: 'Motion',

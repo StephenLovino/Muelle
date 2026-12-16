@@ -7,3 +7,20 @@
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 16px;
 }
+
+/* Running-app indicator dot: scene.rs dark-theme indicator color
+   rgba(255, 255, 255, 215), 4px round. */
+.muelle-dot {
+    background-color: rgba(255, 255, 255, 215);
+    border-radius: 999px;
+}
+
+/* Hover name label: the macOS-style tooltip above the icon. */
+.muelle-label {
+    background-color: rgba(20, 20, 24, 0.92);
+    color: rgba(255, 255, 255, 235);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}

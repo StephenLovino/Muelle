@@ -15,7 +15,14 @@
 // - single monitor (the primary one); per-output docks land later;
 // - the chrome actor carries the magnification headroom, so the reserved
 //   strip is a bit taller than the Rust exclusive zone;
-// - no running-app indicators yet (Phase 2 parity: icons only).
+// - dark glass only (the light palette of scene.rs lands with the theme
+//   setting).
+//
+// Phase 3 parity pieces ported from the Windows dock: the running-app
+// indicator dots (scene.rs: 4px dot, 2px edge margin, under the icon),
+// the click semantics (app.rs: front app minimizes, otherwise focus the
+// newest window), the launch bounce, and the hover name label
+// (WindowPreviews::Never: "magnifies the icon and names the app").
 
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
@@ -94,6 +101,17 @@ const DENSITY_SPACING = {
 // Both are tunable live from prefs.js.
 const MAGNIFY_DEFAULT = true;
 const STIFFNESS_DEFAULT = 16.0; // spring omega, rad/s
+
+// Indicator dot (scene.rs: indicator_size = 4*scale px, indicator_edge_margin
+// = 2*scale px; the dark-theme color rgba(255,255,255,215) is in the
+// stylesheet). GNOME St works in logical pixels, so scale 1 is the base.
+const DOT_SIZE = 4;
+const DOT_MARGIN = 2;
+
+// Launch bounce: two hops over ~half a second with a slight decay (macOS
+// cadence), riding on top of the magnified layout.
+const BOUNCE_HOPS = 2;
+const BOUNCE_MS = 550;
 
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
@@ -258,6 +276,36 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._current = magnify(this._restRects, this._restWidth, -10_000.0,
                                 0.0, this._range, this._maxScale);
 
+        // Running-app indicator dots (scene.rs): one per app, hidden until
+        // the app has windows; placed under the icon, inside the glass.
+        this._showIndicators = cfg.showIndicators !== false;
+        this._showLabels = cfg.showLabels !== false;
+        this._running = apps.map(() => false);
+        this._dotActors = apps.map(() => {
+            const dot = new St.Widget({style_class: 'muelle-dot'});
+            dot.set_size(DOT_SIZE, DOT_SIZE);
+            dot.hide();
+            this.add_child(dot);
+            return dot;
+        });
+
+        // Hover name label (WindowPreviews::Never behaviour). It lives on
+        // uiGroup, not on the dock: the label floats above the magnified
+        // icon, outside the dock actor's headroom, and would be clipped.
+        this._label = new St.Label({style_class: 'muelle-label'});
+        this._label.hide();
+        Main.uiGroup.add_child(this._label);
+        this._labelText = '';
+        this._hoverIndex = -1;
+        this._stageX = 0; // dock origin in stage coords (set by _placeDock)
+        this._stageY = 0;
+
+        // Launch bounce state (see _startBounce).
+        this._bounceIndex = -1;
+        this._bounceOffset = 0.0;
+        this._bounceTimeline = null;
+        this._bounceId = 0;
+
         this.connect('enter-event', this._onEnter.bind(this));
         this.connect('motion-event', this._onMotion.bind(this));
         this.connect('leave-event', this._onLeave.bind(this));
@@ -265,9 +313,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this.connect('destroy', () => {
             this._closeAppMenu();
             this._stopTicks();
+            this._stopBounce();
+            try {
+                Main.uiGroup.remove_child(this._label);
+            } catch (e) {
+                // already gone with the shell
+            }
         });
 
-        this._updateGeometry();
+        this._updateIndicators();
     }
 
     // --- pointer handling ---------------------------------------------------
@@ -294,8 +348,13 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // x pinned the pointer at 1 and killed every click (index -1).
         const [, x] = this.transform_stage_point(stageX, stageY);
         this._cursor = x;
-        if (!this._magnify)
+        this._hoverIndex = this._iconIndexAt(x - this._restOffset);
+        if (!this._magnify) {
+            // No ticks run with magnification off; relayout so the hover
+            // label and dots still track the pointer.
+            this._updateGeometry();
             return Clutter.EVENT_PROPAGATE;
+        }
         this._spring.target = 1.0;
         this._startTicks();
         return Clutter.EVENT_PROPAGATE;
@@ -303,9 +362,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
 
     _onLeave() {
         this._hover = false;
+        this._hoverIndex = -1;
         this._cursor = null;
-        if (!this._magnify)
+        if (!this._magnify) {
+            this._updateGeometry();
             return Clutter.EVENT_PROPAGATE;
+        }
         this._spring.target = 0.0;
         this._startTicks();
         return Clutter.EVENT_PROPAGATE;
@@ -328,7 +390,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         if (button !== 1)
             return Clutter.EVENT_PROPAGATE;
         if (index >= 0)
-            this._launch(index);
+            this._clickApp(index);
         return Clutter.EVENT_STOP;
     }
 
@@ -345,21 +407,43 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         return -1;
     }
 
-    _launch(index) {
+    /** Click semantics ported from the Windows dock (app.rs): an app whose
+     * window is focused minimizes when clicked again (click-front-to-
+     * minimize); a running app focuses its newest window (Dash semantics:
+     * open_new_window alone can ask for a second window while it runs); a
+     * not-running app launches and bounces. */
+    _clickApp(index) {
         const app = this._apps[index];
         if (!app)
             return;
-        // Dash semantics: focus the newest window when the app is already
-        // running; open_new_window(-1) alone can ask for a second window
-        // even while it runs.
+        let windows = [];
+        try {
+            windows = app.shellApp ? app.shellApp.get_windows() : [];
+        } catch (e) {
+            logError(e, `muelle: window query failed for ${app.id}`);
+        }
+        if (windows.length > 0) {
+            const focus = global.display.get_focus_window();
+            if (focus && windows.includes(focus)) {
+                log(`muelle: minimize ${app.id} (front app clicked)`);
+                try {
+                    focus.minimize(global.get_current_time());
+                } catch (e) {
+                    logError(e, 'muelle: minimize failed');
+                }
+                return;
+            }
+            log(`muelle:dbg launch ${app.id} running=${windows.length}`);
+            windows[windows.length - 1].activate(global.get_current_time());
+            return;
+        }
+        this._startBounce(index);
+        this._launchApp(app);
+    }
+
+    _launchApp(app) {
         try {
             if (app.shellApp) {
-                const windows = app.shellApp.get_windows();
-                log(`muelle:dbg launch ${app.id} running=${windows.length}`);
-                if (windows.length > 0) {
-                    windows[windows.length - 1].activate(global.get_current_time());
-                    return;
-                }
                 app.shellApp.open_new_window(-1);
                 return;
             }
@@ -372,6 +456,62 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         } catch (e) {
             logError(e, `muelle: launch failed for ${app.id}`);
         }
+    }
+
+    // --- launch bounce --------------------------------------------------------
+
+    /** Two-hop bounce on the icon of an app that was not running (macOS
+     * cadence); the offset rides on top of the magnified layout each frame. */
+    _startBounce(index) {
+        this._bounceIndex = index;
+        if (!this._bounceTimeline) {
+            this._bounceTimeline = new Clutter.Timeline({duration: BOUNCE_MS});
+            this._bounceTimeline.actor = this;
+            this._bounceId = this._bounceTimeline.connect('new-frame',
+                                                          this._onBounceTick.bind(this));
+        }
+        this._bounceTimeline.stop();
+        this._bounceTimeline.start();
+    }
+
+    _onBounceTick() {
+        const t = Math.min(this._bounceTimeline.get_progress(), 1.0);
+        const hop = Math.abs(Math.sin(Math.PI * BOUNCE_HOPS * t));
+        this._bounceOffset = -this._iconSize * 0.9 * hop * (1.0 - 0.3 * t);
+        if (t >= 1.0) {
+            this._bounceOffset = 0.0;
+            this._bounceIndex = -1;
+        }
+        this._updateGeometry();
+    }
+
+    _stopBounce() {
+        if (!this._bounceTimeline)
+            return;
+        this._bounceTimeline.disconnect(this._bounceId);
+        this._bounceTimeline.stop();
+        this._bounceTimeline = null;
+        this._bounceOffset = 0.0;
+        this._bounceIndex = -1;
+    }
+
+    // --- running indicators ---------------------------------------------------
+
+    /** Running state per app: a dot under every app that has windows
+     * (Phase 3 parity). The extension polls this each second and refreshes
+     * immediately on window-created/closed signals. */
+    _updateIndicators() {
+        for (let i = 0; i < this._apps.length; i++) {
+            const app = this._apps[i];
+            let running = false;
+            try {
+                running = !!(app.shellApp && app.shellApp.get_windows().length > 0);
+            } catch (e) {
+                running = false;
+            }
+            this._running[i] = running;
+        }
+        this._updateGeometry();
     }
 
     // --- right-click menu ---------------------------------------------------
@@ -397,7 +537,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         menu.addMenuItem(header);
         const open = new PopupMenu.PopupMenuItem('Open');
         open.connect('activate', () => {
-            this._launch(index);
+            this._clickApp(index);
             this._closeAppMenu();
         });
         menu.addMenuItem(open);
@@ -494,8 +634,49 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 return;
             const scale = r.width / this._iconSize;
             icon.set_scale(scale, scale);
-            icon.set_position(Math.round(this._restOffset + r.x), floorY);
+            icon.set_position(Math.round(this._restOffset + r.x),
+                              floorY + (i === this._bounceIndex
+                                          ? Math.round(this._bounceOffset) : 0));
+            const dot = this._dotActors[i];
+            if (dot) {
+                if (this._showIndicators && this._running[i]) {
+                    dot.set_position(
+                        Math.round(this._restOffset + r.x + r.width / 2.0
+                                   - DOT_SIZE / 2.0),
+                        this._dockHeight - DOT_SIZE - DOT_MARGIN);
+                    dot.show();
+                } else {
+                    dot.hide();
+                }
+            }
         });
+        this._updateLabel(m);
+    }
+
+    /** Name label above the hovered icon (Windows: hovering "names the
+     * app"). Stage coordinates on uiGroup: dock origin + local layout. */
+    _updateLabel(m) {
+        if (!this._showLabels || this._hoverIndex < 0 || !this._hover) {
+            this._label.hide();
+            return;
+        }
+        const app = this._apps[this._hoverIndex];
+        const r = m.rects[this._hoverIndex];
+        if (!app || !r) {
+            this._label.hide();
+            return;
+        }
+        if (this._labelText !== app.name) {
+            this._labelText = app.name;
+            this._label.set_text(app.name);
+        }
+        const [nw, nh] = this._label.get_preferred_size();
+        const cx = this._stageX + this._restOffset + r.x + r.width / 2.0;
+        const top = this._stageY + this._dockHeight - this._padding
+            - this._iconSize - r.height;
+        this._label.set_position(Math.round(cx - nw / 2.0),
+                                 Math.round(top - nh - 6));
+        this._label.show();
     }
 
     /** Applies new animation config in place (pins unchanged): no rebuild,
@@ -504,11 +685,13 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._magnify = cfg.magnify;
         this._range = clampRange(cfg.range);
         this._spring.omega = cfg.stiffness;
+        this._showIndicators = cfg.showIndicators !== false;
+        this._showLabels = cfg.showLabels !== false;
         const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0;
         this.set_size(Math.ceil(this._restWidth + growth),
                       Math.ceil(this._dockHeight));
-        this._updateGeometry();
+        this._updateIndicators();
     }
 });
 
@@ -577,7 +760,8 @@ function collectApps(configuredPins) {
 
 // Shape written by prefs.js (kept in sync by hand; both ship from here):
 //   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega,
-//    iconSize: px, density: compact|normal|spacious, magnifiedSize: px}
+//    iconSize: px, density: compact|normal|spacious, magnifiedSize: px,
+//    showIndicators: bool, showLabels: bool}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
 
 function configDirPath() {
@@ -605,6 +789,10 @@ function loadConfig() {
         iconSize: ICON_SIZE_DEFAULT,
         density: 'normal',
         magnifiedSize: MAGNIFIED_SIZE_DEFAULT,
+        // muelle-config: show_indicators defaults to true; the hover label
+        // mirrors the Windows WindowPreviews::Never behaviour.
+        showIndicators: true,
+        showLabels: true,
     };
     try {
         const file = Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`);
@@ -627,6 +815,10 @@ function loadConfig() {
                 ? raw.density : defaults.density,
             magnifiedSize: clampInt(raw.magnifiedSize, iconSize,
                                     MAGNIFIED_SIZE_MAX, MAGNIFIED_SIZE_DEFAULT),
+            showIndicators: typeof raw.showIndicators === 'boolean'
+                ? raw.showIndicators : defaults.showIndicators,
+            showLabels: typeof raw.showLabels === 'boolean'
+                ? raw.showLabels : defaults.showLabels,
         };
     } catch (e) {
         logError(e, 'muelle: config unreadable; using defaults');
@@ -646,6 +838,7 @@ export default class MuelleExtension extends Extension {
             this._addDock(apps, cfg);
         }
         this._startConfigPoll();
+        this._startIndicatorWatch();
         Main.layoutManager.connectObject('monitors-changed', () => this._reposition(), this);
     }
 
@@ -740,14 +933,43 @@ export default class MuelleExtension extends Extension {
         });
     }
 
+    /** Keep the indicator dots live: refresh on mutter window events and
+     * poll every second as the floor (the cost is one get_windows() per
+     * pinned app). GNOME 46 has no ui/windowTracker.js module; mutter's
+     * Meta.Display carries the window signals instead. */
+    _startIndicatorWatch() {
+        this._wtIds = [];
+        for (const signal of ['window-created', 'window-closed']) {
+            try {
+                this._wtIds.push(global.display.connect(signal, () => {
+                    if (this._dock)
+                        this._dock._updateIndicators();
+                }));
+            } catch (e) {
+                // signal absent in this shell build; the poll covers it
+            }
+        }
+        this._indPollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, 1,
+            () => {
+                if (this._dock)
+                    this._dock._updateIndicators();
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
     _placeDock(monitor) {
         // Monitor coordinates, not the work area: with `affectsStruts` the
         // work area shrinks by the strut, and deriving the position from it
         // would loop (position -> strut -> work area -> position), the same
         // trap dash-to-dock documents in _resetPosition.
-        this._dock.set_position(
-            Math.round(monitor.x + (monitor.width - this._dock.get_width()) / 2),
-            Math.round(monitor.y + monitor.height - this._dock.get_height()));
+        const x = Math.round(monitor.x
+            + (monitor.width - this._dock.get_width()) / 2);
+        const y = Math.round(monitor.y + monitor.height - this._dock.get_height());
+        this._dock.set_position(x, y);
+        // The hover label is a uiGroup child, so it needs the dock's origin
+        // in stage coordinates.
+        this._dock._stageX = x;
+        this._dock._stageY = y;
     }
 
     _reposition() {
@@ -770,6 +992,20 @@ export default class MuelleExtension extends Extension {
         if (this._pollId) {
             GLib.source_remove(this._pollId);
             this._pollId = 0;
+        }
+        if (this._indPollId) {
+            GLib.source_remove(this._indPollId);
+            this._indPollId = 0;
+        }
+        if (this._wtIds.length) {
+            for (const id of this._wtIds) {
+                try {
+                    global.display.disconnect(id);
+                } catch (e) {
+                    // already gone
+                }
+            }
+            this._wtIds = [];
         }
         if (this._dock) {
             Main.layoutManager.removeChrome(this._dock);
