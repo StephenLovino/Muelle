@@ -1126,6 +1126,18 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   `app.rs` (focused window minimizes, running app re-activates, cold launch
   bounces 2 hops/550ms while starting), hover name label on `Main.uiGroup`,
   and `showIndicators`/`showLabels` prefs switches.
+- Dock position ported (`DockPosition` Left/Right/Bottom + `dock_edge_gap`
+  0..32, default 8): all layout math stays in dock space (u along, v across
+  with v = dockHeight at the screen edge) and maps to actor coordinates per
+  edge exactly like `frame.rs::rect`/`point` — Left `(dockHeight−v, u)`,
+  Right `(v, u)`, Bottom `(u, v)`. Icon pivots anchor the screen-edge side
+  (left `(0,0)`, right `(1,0)`, bottom `(0,1)`) so magnified icons grow
+  inward; dots sit at the edge margin, bounce hops inward, hover labels open
+  on the interior side, the context menu aligns along the strip and opens
+  inward, and the pointer hit-test reads local y for the side docks. Prefs
+  gain a Placement group (position combo + edge-gap spin). Live-verified in
+  the nested shell for all three positions plus a live bottom→left change
+  and an invalid-value fallback, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1146,8 +1158,10 @@ carries the magnification headroom, so the reserved strip is ~82px vs the
 Rust exclusive zone of 57px; indicators watch mutter `window-created`/
 `window-closed` + a 1s poll rather than a `WindowTracker` singleton
 (`ui/windowTracker.js` does not exist in GNOME 46's gresource — it landed in
-a later release); dark glass only; `shell-version` pinned to `["46"]` (risk
-R4: per-release updates).
+a later release); side docks centre in the monitor height rather than below
+a menu-bar strip (Rust `StageKey::top_inset` — GNOME's panel is chrome, not
+a strut source) and the edge gap rides inside the strut; dark glass only;
+`shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary
 

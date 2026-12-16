@@ -113,6 +113,11 @@ const DOT_MARGIN = 2;
 const BOUNCE_HOPS = 2;
 const BOUNCE_MS = 550;
 
+// Screen-edge gap (muelle-config DOCK_EDGE_GAP_RANGE 0..32, default 8).
+const EDGE_GAP_DEFAULT = 8;
+const EDGE_GAP_MIN = 0;
+const EDGE_GAP_MAX = 32;
+
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
 /** `f(d) = 1 − 3d² + 2d³`: 1 under the cursor, 0 from `d = 1` onward. */
@@ -215,6 +220,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._monitorIndex = monitorIndex;
         this._magnify = cfg.magnify;
         this._range = clampRange(cfg.range);
+        // muelle-config DockPosition: left/right run the strip vertically.
+        // All layout math below stays in dock space (u along the strip, v
+        // across it with v = dockHeight at the screen edge); the per-edge
+        // mapping to actor coords is frame.rs::rect.
+        this._position = ['left', 'right'].includes(cfg.position)
+            ? cfg.position : 'bottom';
+        this._vertical = this._position !== 'bottom';
+        this._edgeGap = clampInt(cfg.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
+                                 EDGE_GAP_DEFAULT);
 
         // Configurable metrics (muelle-config: icon size, density spacing,
         // magnified size), and the glass strip derived from them (scene.rs).
@@ -248,8 +262,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // same, scene.rs surface_width/height).
         const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0; // rest coords -> actor coords
-        this.set_size(Math.ceil(this._restWidth + growth),
-                      Math.ceil(this._dockHeight));
+        const alongSize = Math.ceil(this._restWidth + growth);
+        const acrossSize = Math.ceil(this._dockHeight);
+        this.set_size(this._vertical ? acrossSize : alongSize,
+                      this._vertical ? alongSize : acrossSize);
 
         this._glass = new St.Bin({style_class: 'muelle-glass'});
         this.add_child(this._glass);
@@ -258,11 +274,17 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 gicon: app.gicon,
                 icon_size: this._iconSize,
             });
-            // Scale around the bottom-left corner so magnified icons grow
-            // upward from the strip floor, like draw.rs bottom alignment.
-            // The pivot is a 0..1 FRACTION of the actor size, not pixels —
-            // passing ICON_SIZE (48) made icons fly up the screen.
-            icon.set_pivot_point(0, 1);
+            // Scale anchored at the screen-edge side so magnified icons grow
+            // inward from the strip floor (draw.rs bottom alignment; for the
+            // side docks the floor is the screen-edge side wall). The pivot
+            // is a 0..1 FRACTION of the actor size, not pixels — passing
+            // ICON_SIZE (48) made icons fly up the screen.
+            if (this._position === 'left')
+                icon.set_pivot_point(0, 0);
+            else if (this._position === 'right')
+                icon.set_pivot_point(1, 0);
+            else
+                icon.set_pivot_point(0, 1);
             this.add_child(icon);
             return icon;
         });
@@ -337,16 +359,23 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         return Clutter.EVENT_PROPAGATE;
     }
 
+    /** Pointer's along-strip coordinate in actor-local space: local x for
+     * the bottom dock, local y for the side docks. */
+    _localAlong(stageX, stageY) {
+        // transform_stage_point returns [ok, localX, localY] (probe-verified
+        // on mutter 46): x is index 1, NOT index 0 — taking the boolean as
+        // x pinned the pointer at 1 and killed every click (index -1).
+        const [, x, y] = this.transform_stage_point(stageX, stageY);
+        return this._vertical ? y : x;
+    }
+
     _onMotion(actor, event) {
         // GNOME 46: Clutter.Event.get_stage_x/y are gone, and the
         // introspected get_position() throws ("at least 1 argument
         // required" — its out-params are not marked in the binding).
         // Read the pointer from the shell global instead (probe-verified).
         const [stageX, stageY] = global.get_pointer();
-        // transform_stage_point returns [ok, localX, localY] (probe-verified
-        // on mutter 46): x is index 1, NOT index 0 — taking the boolean as
-        // x pinned the pointer at 1 and killed every click (index -1).
-        const [, x] = this.transform_stage_point(stageX, stageY);
+        const x = this._localAlong(stageX, stageY);
         this._cursor = x;
         this._hoverIndex = this._iconIndexAt(x - this._restOffset);
         if (!this._magnify) {
@@ -377,7 +406,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // Recompute from the pointer directly: never depend on a motion
         // event having been delivered first.
         const [stageX, stageY] = global.get_pointer();
-        const [, x] = this.transform_stage_point(stageX, stageY);
+        const x = this._localAlong(stageX, stageY);
         const button = event.get_button();
         const cursor = x - this._restOffset;
         const index = this._iconIndexAt(cursor);
@@ -526,11 +555,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._closeAppMenu();
         const rect = this._current.rects[index] ?? this._restRects[index];
         const center = this._restOffset + rect.x + rect.width / 2.0;
-        const width = this.get_width();
-        const alignment = width > 0
-            ? Math.min(Math.max(center / width, 0.0), 1.0)
+        // Alignment runs along the strip; the menu opens on the interior
+        // side (frame.rs::inward per edge).
+        const span = this._vertical ? this.get_height() : this.get_width();
+        const alignment = span > 0
+            ? Math.min(Math.max(center / span, 0.0), 1.0)
             : 0.5;
-        const menu = new PopupMenu.PopupMenu(this, alignment, St.Side.TOP);
+        const side = this._position === 'left' ? St.Side.RIGHT
+            : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
+        const menu = new PopupMenu.PopupMenu(this, alignment, side);
         Main.uiGroup.add_actor(menu.actor);
         const header = new PopupMenu.PopupMenuItem(app.name,
                                                    {reactive: false, hover: false});
@@ -613,37 +646,70 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             this._stopTicks();
     }
 
-    /** Lays glass and icons out from the spring state (draw.rs::render). */
+    /** Lays glass and icons out from the spring state (draw.rs::render).
+     * The magnifier works in dock space (u along the strip, v across it,
+     * v = dockHeight at the screen edge); the per-edge blocks below map it
+     * to actor coordinates the way frame.rs::rect does. */
     _updateGeometry() {
         const cursor = this._cursor === null ? -10_000.0 : this._cursor - this._restOffset;
         const m = magnify(this._restRects, this._restWidth, cursor,
                           this._spring.value, this._range, this._maxScale);
         this._current = m;
 
-        this._glass.set_position(
-            Math.round(this._restOffset + m.left),
-            Math.round(this._verticalGrowth));
-        this._glass.set_size(
-            Math.max(1, Math.round(m.right - m.left)),
-            this._glassHeight);
+        const alongLen = Math.max(1, Math.round(m.right - m.left));
+        if (this._vertical) {
+            // Left: screen edge at x=0, interior at x=dockHeight.
+            // Right: screen edge at x=dockHeight.
+            const gx = this._position === 'left'
+                ? 0 : this._dockHeight - this._glassHeight;
+            this._glass.set_position(gx,
+                Math.round(this._restOffset + m.left));
+            this._glass.set_size(this._glassHeight, alongLen);
+        } else {
+            this._glass.set_position(
+                Math.round(this._restOffset + m.left),
+                Math.round(this._verticalGrowth));
+            this._glass.set_size(alongLen, this._glassHeight);
+        }
 
-        const floorY = Math.round(this._dockHeight - this._padding - this._iconSize);
+        const bounce = i => (i === this._bounceIndex
+                                 ? Math.round(this._bounceOffset) : 0);
         m.rects.forEach((r, i) => {
             const icon = this._iconActors[i];
             if (!icon)
                 return;
             const scale = r.width / this._iconSize;
             icon.set_scale(scale, scale);
-            icon.set_position(Math.round(this._restOffset + r.x),
-                              floorY + (i === this._bounceIndex
-                                          ? Math.round(this._bounceOffset) : 0));
+            const alongU = Math.round(this._restOffset + r.x);
+            if (this._position === 'left') {
+                // Floor = screen-edge side wall at x = padding; bounce hops
+                // inward (+x). Magnified icons grow toward the interior.
+                icon.set_position(this._padding - bounce(i), alongU);
+            } else if (this._position === 'right') {
+                icon.set_position(
+                    Math.round(this._dockHeight - this._padding
+                               - this._iconSize) + bounce(i),
+                    alongU);
+            } else {
+                const floorY = Math.round(this._dockHeight - this._padding
+                                          - this._iconSize);
+                icon.set_position(alongU, floorY + bounce(i));
+            }
             const dot = this._dotActors[i];
             if (dot) {
                 if (this._showIndicators && this._running[i]) {
-                    dot.set_position(
-                        Math.round(this._restOffset + r.x + r.width / 2.0
-                                   - DOT_SIZE / 2.0),
-                        this._dockHeight - DOT_SIZE - DOT_MARGIN);
+                    const alongCenter = Math.round(this._restOffset + r.x
+                                                   + r.width / 2.0
+                                                   - DOT_SIZE / 2.0);
+                    if (this._position === 'left')
+                        dot.set_position(DOT_MARGIN, alongCenter);
+                    else if (this._position === 'right')
+                        dot.set_position(
+                            this._dockHeight - DOT_MARGIN - DOT_SIZE,
+                            alongCenter);
+                    else
+                        dot.set_position(alongCenter,
+                            this._dockHeight - DOT_SIZE - DOT_MARGIN);
                     dot.show();
                 } else {
                     dot.hide();
@@ -653,8 +719,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._updateLabel(m);
     }
 
-    /** Name label above the hovered icon (Windows: hovering "names the
-     * app"). Stage coordinates on uiGroup: dock origin + local layout. */
+    /** Name label beside the hovered icon (Windows: hovering "names the
+     * app"), on the interior side. Stage coordinates on uiGroup: dock
+     * origin + local layout. */
     _updateLabel(m) {
         if (!this._showLabels || this._hoverIndex < 0 || !this._hover) {
             this._label.hide();
@@ -671,11 +738,24 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             this._label.set_text(app.name);
         }
         const [nw, nh] = this._label.get_preferred_size();
-        const cx = this._stageX + this._restOffset + r.x + r.width / 2.0;
-        const top = this._stageY + this._dockHeight - this._padding
-            - this._iconSize - r.height;
-        this._label.set_position(Math.round(cx - nw / 2.0),
-                                 Math.round(top - nh - 6));
+        const alongCenter = this._restOffset + r.x + r.width / 2.0;
+        let x, y;
+        if (this._position === 'left') {
+            // Interior side of the icon is +x.
+            x = this._stageX + this._padding + r.height + 6;
+            y = this._stageY + alongCenter - nh / 2.0;
+        } else if (this._position === 'right') {
+            x = this._stageX + this._dockHeight - this._padding - r.height
+                - 6 - nw;
+            y = this._stageY + alongCenter - nh / 2.0;
+        } else {
+            // Icon top = floor + iconSize - magnified height.
+            const top = this._stageY + this._dockHeight - this._padding
+                - r.height;
+            x = this._stageX + alongCenter - nw / 2.0;
+            y = top - nh - 6;
+        }
+        this._label.set_position(Math.round(x), Math.round(y));
         this._label.show();
     }
 
@@ -689,8 +769,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._showLabels = cfg.showLabels !== false;
         const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0;
-        this.set_size(Math.ceil(this._restWidth + growth),
-                      Math.ceil(this._dockHeight));
+        const alongSize = Math.ceil(this._restWidth + growth);
+        const acrossSize = Math.ceil(this._dockHeight);
+        this.set_size(this._vertical ? acrossSize : alongSize,
+                      this._vertical ? alongSize : acrossSize);
         this._updateIndicators();
     }
 });
@@ -761,8 +843,10 @@ function collectApps(configuredPins) {
 // Shape written by prefs.js (kept in sync by hand; both ship from here):
 //   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega,
 //    iconSize: px, density: compact|normal|spacious, magnifiedSize: px,
-//    showIndicators: bool, showLabels: bool}
+//    showIndicators: bool, showLabels: bool, position: left|right|bottom,
+//    edgeGap: 0..32 px}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
+// position/edgeGap mirror DockPosition / dock_edge_gap (muelle-config).
 
 function configDirPath() {
     return `${GLib.get_user_config_dir()}/muelle`;
@@ -793,6 +877,9 @@ function loadConfig() {
         // mirrors the Windows WindowPreviews::Never behaviour.
         showIndicators: true,
         showLabels: true,
+        // DockPosition::default() = Bottom; dock_edge_gap default 8.
+        position: 'bottom',
+        edgeGap: EDGE_GAP_DEFAULT,
     };
     try {
         const file = Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`);
@@ -819,6 +906,10 @@ function loadConfig() {
                 ? raw.showIndicators : defaults.showIndicators,
             showLabels: typeof raw.showLabels === 'boolean'
                 ? raw.showLabels : defaults.showLabels,
+            position: ['left', 'right', 'bottom'].includes(raw.position)
+                ? raw.position : defaults.position,
+            edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
+                              defaults.edgeGap),
         };
     } catch (e) {
         logError(e, 'muelle: config unreadable; using defaults');
@@ -845,7 +936,8 @@ export default class MuelleExtension extends Extension {
     _addDock(apps, cfg) {
         const monitor = Main.layoutManager.primaryMonitor;
         this._pinKey = apps.map(a => a.id).join('\u0000');
-        this._metricsKey = [cfg.iconSize, cfg.density, cfg.magnifiedSize].join('|');
+        this._metricsKey = [cfg.iconSize, cfg.density, cfg.magnifiedSize,
+                            cfg.position].join('|');
         this._dock = new MuelleDock(apps, cfg, monitor.index);
         this._placeDock(monitor);
         Main.layoutManager.addChrome(this._dock, {
@@ -886,7 +978,8 @@ export default class MuelleExtension extends Extension {
             return;
         }
         const key = apps.map(a => a.id).join('\u0000');
-        const metrics = [cfg.iconSize, cfg.density, cfg.magnifiedSize].join('|');
+        const metrics = [cfg.iconSize, cfg.density, cfg.magnifiedSize,
+                         cfg.position].join('|');
         if (key !== this._pinKey || metrics !== this._metricsKey) {
             // Pin set or metrics changed: rebuild the strip.
             Main.layoutManager.removeChrome(this._dock);
@@ -961,10 +1054,23 @@ export default class MuelleExtension extends Extension {
         // Monitor coordinates, not the work area: with `affectsStruts` the
         // work area shrinks by the strut, and deriving the position from it
         // would loop (position -> strut -> work area -> position), the same
-        // trap dash-to-dock documents in _resetPosition.
-        const x = Math.round(monitor.x
-            + (monitor.width - this._dock.get_width()) / 2);
-        const y = Math.round(monitor.y + monitor.height - this._dock.get_height());
+        // trap dash-to-dock documents in _resetPosition. Side docks centre
+        // in the monitor height (StageKey::top_inset reserves a menu-bar
+        // strip; GNOME's panel is chrome, not a strut source here).
+        const w = this._dock.get_width();
+        const h = this._dock.get_height();
+        const gap = this._dock._edgeGap;
+        let x, y;
+        if (this._dock._position === 'left') {
+            x = Math.round(monitor.x + gap);
+            y = Math.round(monitor.y + (monitor.height - h) / 2);
+        } else if (this._dock._position === 'right') {
+            x = Math.round(monitor.x + monitor.width - w - gap);
+            y = Math.round(monitor.y + (monitor.height - h) / 2);
+        } else {
+            x = Math.round(monitor.x + (monitor.width - w) / 2);
+            y = Math.round(monitor.y + monitor.height - h - gap);
+        }
         this._dock.set_position(x, y);
         // The hover label is a uiGroup child, so it needs the dock's origin
         // in stage coordinates.

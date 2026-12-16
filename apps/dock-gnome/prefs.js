@@ -62,12 +62,18 @@ const DEFAULTS = {
     magnify: true, range: 144, stiffness: 16,
     iconSize: 48, magnifiedSize: 64, density: 'normal',
     showIndicators: true, showLabels: true,
+    // muelle-config DockPosition::default() = Bottom; dock_edge_gap 0..32, 8.
+    position: 'bottom', edgeGap: 8,
 };
 const DENSITIES = ['compact', 'normal', 'spacious'];
 const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
+const POSITIONS = ['bottom', 'left', 'right'];
+const POSITION_LABELS = ['Bottom', 'Left', 'Right'];
 const ICON_SIZE_MIN = 24;
 const ICON_SIZE_MAX = 96;
 const MAGNIFIED_SIZE_MAX = 160;
+const EDGE_GAP_MIN = 0;
+const EDGE_GAP_MAX = 32;
 
 function clampInt(value, lo, hi, fallback) {
     const n = Math.round(
@@ -103,6 +109,10 @@ function loadConfig() {
             ? raw.showIndicators : DEFAULTS.showIndicators,
         showLabels: typeof raw.showLabels === 'boolean'
             ? raw.showLabels : DEFAULTS.showLabels,
+        position: POSITIONS.includes(raw.position)
+            ? raw.position : DEFAULTS.position,
+        edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
+                          DEFAULTS.edgeGap),
     };
 }
 
@@ -164,6 +174,43 @@ export default class MuellePreferences extends ExtensionPreferences {
             title: 'Dock',
             icon_name: 'preferences-system-symbolic',
         });
+
+        // Placement mirrors muelle-config DockPosition + dock_edge_gap.
+        const placement = new Adw.PreferencesGroup({
+            title: 'Placement',
+            description: 'Which screen edge the dock hugs, and how far off it.',
+        });
+        const positionModel = new Gtk.StringList();
+        for (const label of POSITION_LABELS)
+            positionModel.append(label);
+        const positionRow = new Adw.ComboRow({
+            title: 'Dock position',
+            subtitle: 'Left and Right run the strip vertically.',
+            model: positionModel,
+        });
+        positionRow.selected = Math.max(POSITIONS.indexOf(cfg.position), 0);
+        positionRow.connect('notify::selected', () => {
+            cfg.position = POSITIONS[positionRow.get_selected()]
+                ?? DEFAULTS.position;
+            save();
+        });
+        placement.add(positionRow);
+
+        const edgeGapRow = new Adw.SpinRow({
+            title: 'Edge gap (px)',
+            subtitle: 'Space between the dock and the screen edge (0–32).',
+            adjustment: new Gtk.Adjustment({
+                lower: EDGE_GAP_MIN, upper: EDGE_GAP_MAX,
+                step_increment: 2, page_increment: 8, value: cfg.edgeGap,
+            }),
+        });
+        edgeGapRow.set_digits(0);
+        edgeGapRow.connect('notify::value', () => {
+            cfg.edgeGap = edgeGapRow.get_value();
+            save();
+        });
+        placement.add(edgeGapRow);
+        general.add(placement);
 
         const sizing = new Adw.PreferencesGroup({
             title: 'Size and spacing',
