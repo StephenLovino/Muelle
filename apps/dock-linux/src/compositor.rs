@@ -86,6 +86,10 @@ struct App {
     dark: bool,
     running: bool,
     last_tick: Instant,
+    /// How many `wl_output` globals have sent `Done`; wlroots compositors
+    /// deliver output events after the startup sync, so the dock decides on
+    /// `Done`, not after the roundtrip.
+    outputs_done: usize,
 }
 
 /// Runs the dock until every output's surface closes or the loop errors.
@@ -137,6 +141,7 @@ pub fn run(config: &AppConfig) -> Result<(), String> {
         dark: config.dark,
         running: true,
         last_tick: Instant::now(),
+        outputs_done: 0,
     };
 
     // Collect and bind the globals; the roundtrip flushes everything the
@@ -147,25 +152,36 @@ pub fn run(config: &AppConfig) -> Result<(), String> {
     queue
         .roundtrip(&mut app)
         .map_err(|error| format!("Wayland roundtrip failed: {error}"))?;
+    // The roundtrip dispatches the registry globals — and with them creates
+    // every bind request — but returns as soon as the sync callback lands,
+    // which can happen before those requests are flushed. Without this flush
+    // the compositor never learns about the binds (wl_output in particular)
+    // and sends no further events, so the fd source below would never fire.
+    queue
+        .flush()
+        .map_err(|error| format!("flushing the global binds: {error}"))?;
     app.caps = Capabilities::from_globals(&app.globals);
     crate::log_msg!("INFO", "capabilities: {}", app.caps.describe());
     if !app.caps.usable() {
         return Err(no_layer_shell_message(&app.caps));
     }
 
-    // Outputs finished their events during the roundtrip; place the dock on
-    // each one that reported geometry.
+    // Synchronous servers (events before the sync) get their docks here;
+    // wlroots sends output events after the roundtrip and the `Done`
+    // dispatch places them there. Outputs without geometry yet are left to
+    // the `Done` path so the warning in `create_dock` stays meaningful.
     let count = app.outputs.len();
     for index in 0..count {
-        app.create_dock(index);
+        if app.outputs[index].1.width > 0 {
+            app.create_dock(index);
+        }
     }
-    if app.docks.is_empty() {
-        return Err("no wl_output reported geometry; cannot place the dock".to_owned());
-    }
-    crate::log_msg!("INFO", "dock placed on {} output(s)", app.docks.len());
 
     // calloop polls a duplicate of the Wayland fd; the callback owns the
-    // queue and the app state.
+    // queue, the app state and the loop signal. The give-up message travels
+    // out through a shared cell because the closure owns everything else.
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let outcome_cb = std::rc::Rc::clone(&outcome);
     let fd = queue
         .as_fd()
         .try_clone_to_owned()
@@ -198,6 +214,11 @@ pub fn run(config: &AppConfig) -> Result<(), String> {
                 }
                 app.conn.flush().ok();
                 if !app.running {
+                    if app.docks.is_empty() {
+                        *outcome_cb.borrow_mut() = Some(
+                            "no wl_output reported geometry; cannot place the dock".to_owned(),
+                        );
+                    }
                     signal.stop();
                     return Ok(PostAction::Remove);
                 }
@@ -208,6 +229,9 @@ pub fn run(config: &AppConfig) -> Result<(), String> {
     event_loop
         .run(None, &mut (), |_| {})
         .map_err(|error| format!("event loop: {error}"))?;
+    if let Some(message) = outcome.borrow().clone() {
+        return Err(message);
+    }
     Ok(())
 }
 
@@ -282,6 +306,13 @@ impl App {
         });
         self.dock_by_surface
             .insert(self.docks[index].layer.surface().id(), index);
+        crate::log_msg!(
+            "INFO",
+            "dock placed on output {} ({}x{})",
+            info.name,
+            info.width,
+            info.height
+        );
     }
 
     fn dock_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
@@ -462,6 +493,7 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
         if let wl_output::Event::Done = event {
             // Geometry is complete; place the dock once the globals are
             // bound (the roundtrip may have ended before this output).
+            state.outputs_done += 1;
             if state.caps.usable()
                 && let Some(index) = state
                     .outputs
@@ -469,6 +501,11 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
                     .position(|(known, _)| known.id() == output.id())
             {
                 state.create_dock(index);
+            }
+            // Every output answered and none could host a dock: give up
+            // instead of idling forever.
+            if state.outputs_done >= state.outputs.len() && state.docks.is_empty() {
+                state.running = false;
             }
             return;
         }
@@ -480,17 +517,20 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
             return;
         };
         match event {
-            wl_output::Event::Geometry {
-                x,
-                y,
-                physical_width,
-                physical_height,
-                ..
-            } => {
+            wl_output::Event::Geometry { x, y, .. } => {
                 info.x = x;
                 info.y = y;
-                info.width = physical_width.max(0) as u32;
-                info.height = physical_height.max(0) as u32;
+            }
+            // The mode carries the pixel size. `Geometry`'s physical_width
+            // is millimetres — and zero on wlroots — so it cannot be a size.
+            wl_output::Event::Mode {
+                width,
+                height,
+                flags,
+                ..
+            } if flags == wayland_client::WEnum::Value(wl_output::Mode::Current) => {
+                info.width = width.max(0) as u32;
+                info.height = height.max(0) as u32;
             }
             wl_output::Event::Scale { factor } => info.scale = factor,
             wl_output::Event::Name { name } => info.name = name,
