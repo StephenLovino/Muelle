@@ -11,6 +11,14 @@
 
 ---
 
+> **Strategy update (2026-12-17):** the GNOME Shell extension
+> (`apps/dock-gnome`) is now the **primary** Linux dock. The owner's daily
+> driver is Zorin OS / GNOME on Wayland, which has no layer-shell, so the
+> Rust `dock-linux` cannot run there; it is **paused** (still valid for
+> KDE/Sway). The KDE-first ordering below is historical; subsequent work
+> (running indicators, window switching, menus, search) goes into the
+> extension. See `apps/dock-gnome/README.md`.
+
 ## 0. How to use this plan
 
 **This plan is a guide, not a contract.** Ismail leads the Linux port and may change anything in it:

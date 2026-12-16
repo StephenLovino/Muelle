@@ -216,7 +216,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             });
             // Scale around the bottom-left corner so magnified icons grow
             // upward from the strip floor, like draw.rs bottom alignment.
-            icon.set_pivot_point(0, ICON_SIZE);
+            // The pivot is a 0..1 FRACTION of the actor size, not pixels —
+            // passing ICON_SIZE (48) made icons fly up the screen.
+            icon.set_pivot_point(0, 1);
             this.add_child(icon);
             return icon;
         });
@@ -257,7 +259,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // required" — its out-params are not marked in the binding).
         // Read the pointer from the shell global instead (probe-verified).
         const [stageX, stageY] = global.get_pointer();
-        const [x] = this.transform_stage_point(stageX, stageY);
+        // transform_stage_point returns [ok, localX, localY] (probe-verified
+        // on mutter 46): x is index 1, NOT index 0 — taking the boolean as
+        // x pinned the pointer at 1 and killed every click (index -1).
+        const [, x] = this.transform_stage_point(stageX, stageY);
         this._cursor = x;
         if (!this._magnify)
             return Clutter.EVENT_PROPAGATE;
@@ -280,7 +285,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // Recompute from the pointer directly: never depend on a motion
         // event having been delivered first.
         const [stageX, stageY] = global.get_pointer();
-        const [x] = this.transform_stage_point(stageX, stageY);
+        const [, x] = this.transform_stage_point(stageX, stageY);
         const cursor = x - this._restOffset;
         const index = this._iconIndexAt(cursor);
         log(`muelle:dbg press btn=${event.get_button()} ` +
@@ -309,12 +314,17 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const app = this._apps[index];
         if (!app)
             return;
-        log(`muelle:dbg launch ${app.id} shellApp=${app.shellApp ? 'yes' : 'no'}`);
-        // Shell.AppInfo.open_new_window(-1) is what the GNOME dash itself
-        // calls: launches when the app is stopped, activates the newest
-        // window when it is already running.
+        // Dash semantics: focus the newest window when the app is already
+        // running; open_new_window(-1) alone can ask for a second window
+        // even while it runs.
         try {
             if (app.shellApp) {
+                const windows = app.shellApp.get_windows();
+                log(`muelle:dbg launch ${app.id} running=${windows.length}`);
+                if (windows.length > 0) {
+                    windows[windows.length - 1].activate(global.get_current_time());
+                    return;
+                }
                 app.shellApp.open_new_window(-1);
                 return;
             }

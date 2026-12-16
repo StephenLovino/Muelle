@@ -4,6 +4,11 @@ A macOS-style dock **inside** GNOME Shell: a dark glass strip pinned to the
 bottom of the primary monitor with elastic magnification, seeded from the
 same installed-app candidate list as `apps/dock-linux`.
 
+**Status (2026-12-17): this extension is the primary Linux dock.** GNOME
+implements no layer-shell, so the Rust `dock-linux` cannot run in a GNOME
+session at all — it is paused (still applicable to KDE/Sway). Future work
+(running indicators, window switching, menus, search) lands here.
+
 ## Settings
 
 The gear icon next to the extension in Extension Manager opens the settings
@@ -47,11 +52,16 @@ shell instead: `gnome-shell --nested` (it loads the same extensions; disable
   glass); magnified icons stay inside the reserved band.
 - **No running-app indicators** yet — Phase 2 parity is icons only.
 - **Dark glass only**, like the Rust Phase 2 palette.
+- **No window switching / right-click menus** yet.
 
 ## Known limits
 
 - `shell-version` is `["46"]` (Zorin OS 18.2 / Ubuntu 24.04 generation).
   Other GNOME releases may need API updates (plan risk R4).
-- Launching goes through `Shell.App` (activate semantics, GPU preference)
-  with a `Gio.AppInfo` fallback; `Terminal=true` entries are not wrapped in a
-  terminal emulator yet, same as the Rust dock's Phase 2 note.
+- Launching follows dash semantics: a running app's newest window is
+  focused, a stopped app gets `open_new_window(-1)`, with a `Gio.AppInfo`
+  fallback; `Terminal=true` entries are not wrapped in a terminal emulator
+  yet, same as the Rust dock's Phase 2 note.
+- Clicks are verified by hand on the live session (a nested test shell has
+  no pointer input); the transform/hit-test math was probe-verified on
+  mutter 46.

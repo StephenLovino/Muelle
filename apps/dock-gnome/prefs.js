@@ -203,8 +203,8 @@ export default class MuellePreferences extends ExtensionPreferences {
         const list = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 4,
-            margins_top: 6, margins_bottom: 6,
-            margins_start: 12, margins_end: 12,
+            margin_top: 6, margin_bottom: 6,
+            margin_start: 12, margin_end: 12,
         });
         pinsGroup.add(list);
 
@@ -277,15 +277,19 @@ export default class MuellePreferences extends ExtensionPreferences {
         const box = new Gtk.Box({
             orientation: Gtk.Orientation.VERTICAL,
             spacing: 12,
-            margins_top: 12, margins_bottom: 12,
-            margins_start: 12, margins_end: 12,
+            margin_top: 12, margin_bottom: 12,
+            margin_start: 12, margin_end: 12,
         });
         dialog.set_content(box);
 
         const entry = new Gtk.Entry({placeholder_text: 'Search apps…', hexpand: true});
         box.append(entry);
 
-        const store = new Gio.ListStore();
+        // Gtk.StringList, not Gio.ListStore: a ListStore only accepts
+        // GObjects (plain {id, name} objects are rejected), so `rows`
+        // below keeps the app objects parallel to the store indices.
+        const store = new Gtk.StringList();
+        const rows = [];
         const selection = new Gtk.SingleSelection({model: store, autoselect: true});
         const factory = new Gtk.SignalListItemFactory();
         factory.connect('setup', (_f, item) => {
@@ -293,7 +297,7 @@ export default class MuellePreferences extends ExtensionPreferences {
             item.set_child(label);
         });
         factory.connect('bind', (_f, item) => {
-            item.get_child().set_label(item.get_item().name);
+            item.get_child().set_label(item.get_item());
         });
         const listView = new Gtk.ListView({
             factory,
@@ -308,19 +312,21 @@ export default class MuellePreferences extends ExtensionPreferences {
         const refresh = () => {
             const q = entry.get_text().toLowerCase();
             store.remove_all();
+            rows.length = 0;
             for (const app of all) {
                 if (cfg.pins.includes(app.id))
                     continue;
                 if (q && !app.name.toLowerCase().includes(q)
                         && !app.id.toLowerCase().includes(q))
                     continue;
-                store.append(app);
+                rows.push(app);
+                store.append(app.name);
             }
         };
         entry.connect('changed', refresh);
 
-        const addSelected = () => {
-            const app = selection.get_selected_item();
+        const addSelected = position => {
+            const app = rows[position ?? selection.get_selected()];
             if (!app)
                 return;
             cfg.pins.push(app.id);
@@ -335,12 +341,12 @@ export default class MuellePreferences extends ExtensionPreferences {
         const cancel = new Gtk.Button({label: 'Cancel'});
         cancel.connect('clicked', () => dialog.close());
         const add = new Gtk.Button({label: 'Add', css_classes: ['suggested-action']});
-        add.connect('clicked', addSelected);
+        add.connect('clicked', () => addSelected());
         buttons.append(cancel);
         buttons.append(add);
         box.append(buttons);
 
-        listView.connect('activate', addSelected);
+        listView.connect('activate', (_lv, position) => addSelected(position));
         refresh();
         dialog.present();
     }
