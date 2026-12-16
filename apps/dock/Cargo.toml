@@ -25,6 +25,9 @@ png = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
 serde.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
+# Windows-only platform code; the dock binary is stubbed on other OSes
+# (plan-linux.md §7.3). The Linux dock lives in apps/dock-linux.
+[target.'cfg(windows)'.dependencies]
 windows-core.workspace = true
 windows-collections = "0.3"
 windows-future = "0.3"
@@ -87,5 +90,5 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Pipes", "Win32_System_ProcessStatus"] }

@@ -12,6 +12,8 @@ muelle-config.workspace = true
 serde.workspace = true
 serde_json = "1"
 thiserror.workspace = true
+# Windows-only platform layer; on Linux the crate compiles empty (plan-linux.md §7.3).
+[target.'cfg(windows)'.dependencies]
 # `#[implement]` (COM callbacks in `status`) expands to paths in windows-core.
 windows-core.workspace = true
 windows = { workspace = true, features = [
@@ -63,5 +65,5 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_LibraryLoader"] }

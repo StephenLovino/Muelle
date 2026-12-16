@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/dock", "apps/settings/src-tauri", "spikes"]
+members = ["crates/*", "apps/dock", "apps/dock-linux", "apps/settings/src-tauri", "spikes"]
 
 [workspace.package]
 version = "0.1.40"

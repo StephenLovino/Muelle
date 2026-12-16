@@ -12,44 +12,81 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
 mod accessories;
+#[cfg(windows)]
 mod app;
+#[cfg(windows)]
 mod appearance;
+#[cfg(windows)]
 mod assets;
+#[cfg(windows)]
 mod bluetooth;
+#[cfg(windows)]
 mod claude;
+#[cfg(windows)]
 mod clock;
+#[cfg(windows)]
 mod desktop_corner;
+#[cfg(windows)]
 mod drop;
+#[cfg(windows)]
 mod edge_watch;
+#[cfg(windows)]
 mod flight;
+#[cfg(windows)]
 mod folder_menu;
+#[cfg(windows)]
 mod folder_stack_view;
+#[cfg(windows)]
 mod gfx;
+#[cfg(windows)]
 mod group_view;
+#[cfg(windows)]
 mod guard;
+#[cfg(windows)]
 mod mascot;
+#[cfg(windows)]
 mod media;
+#[cfg(windows)]
 mod menu;
+#[cfg(windows)]
 mod menubar;
+#[cfg(windows)]
 mod moments;
+#[cfg(windows)]
 mod multi_window_view;
+#[cfg(windows)]
 mod overlays;
+#[cfg(windows)]
 mod recovery;
+#[cfg(windows)]
 mod scene;
+#[cfg(windows)]
 mod search_worker;
+#[cfg(windows)]
 mod shell_work;
+#[cfg(windows)]
 mod strings;
+#[cfg(windows)]
 mod thumbnails;
+#[cfg(windows)]
 use muelle_shell::tiles;
+#[cfg(windows)]
 mod tray;
+#[cfg(windows)]
 mod usage;
+#[cfg(windows)]
 mod weather;
 
+#[cfg(windows)]
 use std::env;
 
+#[cfg(windows)]
 use anyhow::{Context, Result, bail};
+#[cfg(windows)]
 use muelle_shell::{autostart, taskbar};
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
@@ -66,6 +103,7 @@ use windows::{
     core::{Owned, w},
 };
 
+#[cfg(windows)]
 fn main() -> Result<()> {
     // Suppress system modal error dialogs (missing DLLs, missing ordinals in 3rd-party shell extensions).
     // SAFETY: Affects process-level error mode without side effects on memory or concurrency.
@@ -130,6 +168,7 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn run_dock(recovered: bool) -> Result<()> {
     // SAFETY: The static name is valid; the handle is released when the process exits.
     let _single = unsafe { Owned::new(CreateMutexW(None, false, w!("Local\\Muelle.Dock"))?) };
@@ -194,6 +233,7 @@ fn run_dock(recovered: bool) -> Result<()> {
 /// or a repository from a terminal, which then stayed in use and could not
 /// be moved or removed while those programs ran. On failure Muelle keeps the
 /// folder it has.
+#[cfg(windows)]
 fn leave_working_folder() {
     if let Some(home) = env::var_os("USERPROFILE") {
         let _ = env::set_current_dir(home);
@@ -204,6 +244,7 @@ fn leave_working_folder() {
 /// At sign-in that is mostly antivirus holding an image it has not yet
 /// trusted, which no code in the process can shorten; logged to tell it apart
 /// from Muelle's own startup.
+#[cfg(windows)]
 fn launch_delay_ms() -> Option<u64> {
     use windows::Win32::{
         Foundation::FILETIME,
@@ -230,6 +271,7 @@ fn launch_delay_ms() -> Option<u64> {
 }
 
 /// See `initialize_dock`.
+#[cfg(windows)]
 fn keep_mta_alive() -> Result<()> {
     // SAFETY: No arguments; the cookie is dropped without decrementing.
     unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() }
@@ -237,6 +279,7 @@ fn keep_mta_alive() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn initialize_dock() -> Result<()> {
     // Worker threads (Task Scheduler, icons, the tray) join and leave COM's
     // multithreaded apartment. When the last one left, COM tore the MTA down
@@ -268,6 +311,7 @@ fn initialize_dock() -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(windows)]
 mod startup_com_tests {
     use super::*;
     use std::process::Command;
@@ -330,4 +374,13 @@ mod startup_com_tests {
         anyhow::ensure!(status.success(), "child failed: {status}");
         Ok(())
     }
+}
+
+// The Windows dock never runs elsewhere; the Linux dock is `apps/dock-linux`
+// (binary `muelle-linux`), per plan-linux.md §7.3.
+#[cfg(not(windows))]
+fn main() {
+    eprintln!(
+        "muelle: the Windows dock does not run on this OS; use the Linux dock package instead"
+    );
 }

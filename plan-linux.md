@@ -1023,12 +1023,27 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 | D-09 | systemd user service replaces the resident watchdog where available | 7.4 |
 | D-10 | App ID `io.github.crafter_station.Muelle` (or a project domain) | 13.3 |
 | D-11 | Panel takeover is opt-in; non-persistent mechanism preferred | 14.1 |
+| D-12 | Spike gating via `#[path]` wrapper bins (a bin cannot compile empty) | 7.3 |
+| D-13 | Settings backend fully Windows-gated in Phase 0; the platform split lands with Phases 1/5 | 5.8, 7.3 |
 
 ---
 
 ## 20. Phase results
 
 *(Empty. Add an entry at the end of each phase: date, what was done, measurements against 10.1, deviations from this plan and the decisions taken.)*
+
+### Phase 0 (partial) — workspace groundwork, 2026-12-16
+
+**Done**
+
+- The workspace builds, lints and tests on Linux (`cargo check/test/clippy --workspace --all-targets`, Ubuntu runner image; `muelle-config` 71 tests, `muelle-core` 94 tests pass). Windows side cross-checked with `--target x86_64-pc-windows-msvc` for the pure-Rust crates (`spikes`, `muelle-shell`, `muelle-search`); the C-dependent crates (`ring`, `aws-lc-sys` via reqwest) cannot cross-compile from Linux and are left to the Windows CI job.
+- `muelle-shell` and `muelle-search` compile empty on non-Windows (`#![cfg(windows)]`, deps under `[target.'cfg(windows)']`), per §7.3.
+- `spikes`: the Windows implementations moved verbatim to `spikes/src/impl/`; thin wrapper bins in `src/bin/` load them with `#[path]` under `#[cfg(windows)]` and carry a `#[cfg(not(windows))] fn main() {}` stub (D-12). `spike_mascot`/`spike_menu` re-export the pulled-in dock modules at the crate root because they reference `crate::gfx`, `crate::app`, `crate::mascot`, `crate::appearance`, `crate::scene`.
+- `apps/dock` and `apps/settings`: every top-level item gated `#[cfg(windows)]` plus a stub `main` on other OSes; `build.rs` files no-op where resources/Tauri assets do not apply. The Settings backend is Windows-only for Phase 0 (D-13); the Tauri + WebKitGTK split of §5.8 lands with Phases 1/5.
+- New Linux skeletons: `crates/muelle-wayland`, `crates/muelle-desktop`, `apps/dock-linux` (bin `muelle-linux`, in workspace members), `scripts/linux/dev.sh`.
+- CI: `check-linux` job added (fmt, clippy, tests on ubuntu-latest). The Windows job is unchanged.
+
+**Not done yet in Phase 0**: spikes (a)–(g) and their results here; D-01…D-11 confirmations; Windows CI approval of the gating diff; `muelle-xdg` (Phase 1).
 
 ---
 

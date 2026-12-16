@@ -1,3 +1,8 @@
+//! Windows shell integration: taskbar, COM, Win32 APIs.
+//!
+//! Windows-only: on Linux this crate compiles empty (plan-linux.md §7.3).
+#![cfg(windows)]
+
 pub mod accessories;
 pub mod app_badges;
 pub mod appbar;

@@ -1,0 +1,13 @@
+[package]
+name = "muelle-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# Linux-only D-Bus services (plan-linux.md §5.7). `zbus` lands with the phase
+# that first needs it.
+[target.'cfg(target_os = "linux")'.dependencies]

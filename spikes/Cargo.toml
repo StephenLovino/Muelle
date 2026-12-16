@@ -9,6 +9,15 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+muelle-core.workspace = true
+muelle-config.workspace = true
+muelle-shell.workspace = true
+serde.workspace = true
+serde_json = "1"
+
+# Windows-only spike code; the wrappers cfg it out on other platforms.
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Devices_Enumeration",
     "Foundation",
@@ -56,15 +65,31 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics.workspace = true
-anyhow.workspace = true
 windows-core.workspace = true
-muelle-core.workspace = true
-muelle-config.workspace = true
-muelle-shell.workspace = true
 windows-collections = "0.3"
-serde.workspace = true
-serde_json = "1"
 
 [dev-dependencies]
 # The shared mascot diagnostic exports PNG contact sheets in tests only.
 png = "0.18"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

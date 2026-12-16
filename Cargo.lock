@@ -2327,6 +2327,18 @@ name = "muelle-core"
 version = "0.1.40"
 
 [[package]]
+name = "muelle-desktop"
+version = "0.1.40"
+
+[[package]]
+name = "muelle-linux"
+version = "0.1.40"
+dependencies = [
+ "muelle-config",
+ "muelle-core",
+]
+
+[[package]]
 name = "muelle-search"
 version = "0.1.40"
 dependencies = [
@@ -2368,6 +2380,10 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "muelle-wayland"
+version = "0.1.40"
 
 [[package]]
 name = "muelle-weather"

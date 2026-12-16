@@ -1,30 +1,15 @@
-//! Checks that a scheduled task can be deleted through the Task Scheduler API
-//! (what `autostart::delete_legacy_task` does), with a throwaway task.
-//! Usage: `spike_taskdelete <name>`; prints whether it existed and is gone.
+//! Thin binary target for the Windows-only implementation in
+//! `src/impl/spike_taskdelete.rs`, cfg-gated so the crate compiles empty on Linux
+//! (plan-linux.md §7.3). The implementation file is unchanged.
 
-use windows::{
-    Win32::System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
-        TaskScheduler::{ITaskService, TaskScheduler},
-        Variant::VARIANT,
-    },
-    core::{BSTR, Result},
-};
+#[cfg(windows)]
+#[path = "../impl/spike_taskdelete.rs"]
+mod imp;
 
-fn main() -> Result<()> {
-    let name = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "MuelleTest-borrar".into());
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-        let none = VARIANT::default();
-        service.Connect(&none, &none, &none, &none)?;
-        let folder = service.GetFolder(&BSTR::from("\\"))?;
-        let existed = folder.GetTask(&BSTR::from(name.as_str())).is_ok();
-        let deleted = folder.DeleteTask(&BSTR::from(name.as_str()), 0);
-        let still = folder.GetTask(&BSTR::from(name.as_str())).is_ok();
-        println!("existed={existed} delete={deleted:?} still_there={still}");
-    }
-    Ok(())
+#[cfg(windows)]
+fn main() {
+    imp::main();
 }
+
+#[cfg(not(windows))]
+fn main() {}

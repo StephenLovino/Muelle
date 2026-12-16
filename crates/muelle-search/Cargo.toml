@@ -10,6 +10,9 @@ workspace = true
 [dependencies]
 muelle-config.workspace = true
 muelle-shell.workspace = true
+
+# Windows-only platform layer; on Linux the crate compiles empty (plan-linux.md §7.3).
+[target.'cfg(windows)'.dependencies]
 windows-numerics.workspace = true
 windows = { workspace = true, features = [
     "ApplicationModel",

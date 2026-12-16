@@ -10,7 +10,9 @@ workspace = true
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
-[dependencies]
+# The whole settings backend is Windows-only for now (plan-linux.md §5.8);
+# on other platforms the crate compiles to a stub main.
+[target.'cfg(windows)'.dependencies]
 muelle-config.workspace = true
 muelle-shell.workspace = true
 serde.workspace = true
@@ -30,7 +32,7 @@ windows = { workspace = true, features = ["Devices_Geolocation", "Foundation", "
 windows-core.workspace = true
 windows-future = "0.3"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 # Test fixtures expand GitHub's RUNNER~1 temp alias (wallpapers/tests.rs).
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 

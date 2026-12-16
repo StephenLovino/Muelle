@@ -3,6 +3,8 @@
 //!
 //! The dock runs it as a worker process of its own, so that neither can take
 //! the other down, and it exits when the dock does.
+#![cfg(windows)]
+// Windows-only search window: on Linux the crate compiles empty (plan-linux.md §7.3).
 
 // A test that cannot set itself up should stop there.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]

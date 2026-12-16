@@ -1,0 +1,13 @@
+[package]
+name = "muelle-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# Linux-only compositor layer (plan-linux.md §7.2). Dependencies land with the
+# phases that need them (wayland-client, smithay-client-toolkit, calloop, ...).
+[target.'cfg(target_os = "linux")'.dependencies]

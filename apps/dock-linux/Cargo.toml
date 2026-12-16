@@ -1,0 +1,16 @@
+[package]
+name = "muelle-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The Linux dock (plan-linux.md §7.2). The binary is named `muelle-linux` so a
+# workspace build never collides with the Windows `muelle.exe`; packaging
+# installs it as /usr/bin/muelle (§7.3).
+[target.'cfg(target_os = "linux")'.dependencies]
+muelle-config.workspace = true
+muelle-core.workspace = true

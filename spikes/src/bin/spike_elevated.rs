@@ -1,13 +1,15 @@
-//! Reports whether processes run elevated, as the dock decides it.
-//! Usage: spike_elevated <pid> [pid...]
+//! Thin binary target for the Windows-only implementation in
+//! `src/impl/spike_elevated.rs`, cfg-gated so the crate compiles empty on Linux
+//! (plan-linux.md §7.3). The implementation file is unchanged.
 
-use muelle_shell::launcher::process_is_elevated;
+#[cfg(windows)]
+#[path = "../impl/spike_elevated.rs"]
+mod imp;
 
+#[cfg(windows)]
 fn main() {
-    for pid in std::env::args()
-        .skip(1)
-        .filter_map(|arg| arg.parse::<u32>().ok())
-    {
-        println!("{pid}: elevated={}", process_is_elevated(pid));
-    }
+    imp::main();
 }
+
+#[cfg(not(windows))]
+fn main() {}
