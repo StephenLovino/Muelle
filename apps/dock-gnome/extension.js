@@ -244,9 +244,11 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _onMotion(actor, event) {
-        // GNOME 46 removed Clutter.Event.get_stage_x/get_stage_y; the
-        // replacement get_position() yields [x, y] in stage coordinates.
-        const [stageX, stageY] = event.get_position();
+        // GNOME 46: Clutter.Event.get_stage_x/y are gone, and the
+        // introspected get_position() throws ("at least 1 argument
+        // required" — its out-params are not marked in the binding).
+        // Read the pointer from the shell global instead (probe-verified).
+        const [stageX, stageY] = global.get_pointer();
         const [x] = this.transform_stage_point(stageX, stageY);
         this._cursor = x;
         if (!this._dbgMotion) {
@@ -272,10 +274,14 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _onPress(actor, event) {
-        const cursor = this._cursor === null ? null : this._cursor - this._restOffset;
-        const index = cursor === null ? -1 : this._iconIndexAt(cursor);
+        // Recompute from the pointer directly: never depend on a motion
+        // event having been delivered first.
+        const [stageX, stageY] = global.get_pointer();
+        const [x] = this.transform_stage_point(stageX, stageY);
+        const cursor = x - this._restOffset;
+        const index = this._iconIndexAt(cursor);
         log(`muelle:dbg press btn=${event.get_button()} ` +
-            `cursor=${this._cursor} index=${index}`);
+            `x=${Math.round(x)} index=${index}`);
         if (event.get_button() !== 1)
             return Clutter.EVENT_PROPAGATE;
         if (index >= 0)
@@ -337,7 +343,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         if (!this._timeline)
             return;
         this._timeline.disconnect(this._timelineId);
-        this._timeline.destroy();
+        this._timeline.stop();
         this._timeline = null;
     }
 
