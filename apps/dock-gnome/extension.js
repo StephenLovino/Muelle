@@ -163,13 +163,20 @@ function magnify(restRects, restWidth, cursor, amount) {
 
 // --- the dock actor --------------------------------------------------------
 
-var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
+// St.Widget, not Clutter.Actor: mutter 46's ClutterActor binding has no
+// `track-hover` property (verified on GNOME 46 / mutter 46.2), while St
+// widgets still expose it. St.Widget is a plain container (no layout
+// manager), so children keep their manual set_position placement.
+var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     _init(apps, monitorIndex) {
         // reactive: without it the actor receives no pointer events at all
-        // (no clicks, no hover). track_hover: enter/leave drive the magnifier.
+        // (no clicks, no hover). track_hover: enter/leave/motion drive the
+        // magnifier.
         super._init({ reactive: true, track_hover: true });
         this._apps = apps;
         this._monitorIndex = monitorIndex;
+        log(`muelle:dbg dock built reactive=${this.get_reactive()} ` +
+            `track_hover=${this.get_track_hover()} size=${this.get_width()}x${this.get_height()}`);
 
         // Resting layout (layout.rs): icons at PADDING, gap GAP apart.
         this._restRects = apps.map((_, i) => ({
@@ -224,6 +231,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
     // --- pointer handling ---------------------------------------------------
 
     _onEnter() {
+        this._dbgMotion = false;
+        log('muelle:dbg enter');
         this._hover = true;
         if (!MAGNIFY)
             return Clutter.EVENT_PROPAGATE;
@@ -235,6 +244,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
     _onMotion(actor, event) {
         const [x] = this.transform_stage_point(event.get_stage_x(), event.get_stage_y());
         this._cursor = x;
+        if (!this._dbgMotion) {
+            this._dbgMotion = true;
+            log(`muelle:dbg motion x=${Math.round(x)}`);
+        }
         if (!MAGNIFY)
             return Clutter.EVENT_PROPAGATE;
         this._spring.target = 1.0;
@@ -243,6 +256,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
     }
 
     _onLeave() {
+        log('muelle:dbg leave');
         this._hover = false;
         this._cursor = null;
         if (!MAGNIFY)
@@ -253,10 +267,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
     }
 
     _onPress(actor, event) {
-        if (event.get_button() !== 1)
-            return Clutter.EVENT_PROPAGATE;
         const cursor = this._cursor === null ? null : this._cursor - this._restOffset;
         const index = cursor === null ? -1 : this._iconIndexAt(cursor);
+        log(`muelle:dbg press btn=${event.get_button()} ` +
+            `cursor=${this._cursor} index=${index}`);
+        if (event.get_button() !== 1)
+            return Clutter.EVENT_PROPAGATE;
         if (index >= 0)
             this._launch(index);
         return Clutter.EVENT_STOP;
@@ -278,6 +294,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends Clutter.Actor {
         const app = this._apps[index];
         if (!app)
             return;
+        log(`muelle:dbg launch ${app.id} shellApp=${app.shellApp ? 'yes' : 'no'}`);
         // Shell.AppInfo.open_new_window(-1) is what the GNOME dash itself
         // calls: launches when the app is stopped, activates the newest
         // window when it is already running.
