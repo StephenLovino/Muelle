@@ -1225,6 +1225,31 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   semantics (21 assertions, all passing); nested shell verified with a
   seeded config (2 apps + 2 groups incl. a 6-member badge group): `using 4
   dock entries`, dock placed, zero JS errors.
+- Pinned folders ported (`muelle-shell folder.rs` + `dock/src/app/folders.rs`):
+  the config gains `pinnedFolders: [{path, view, sort}]` (muelle-config
+  `PinnedFolder`, camelCase, defaults Grid/Name); the folder id is its path
+  and entries trail the pin walk (`rendering.rs`: shortcuts → folders →
+  downloads/Trash). `normalize_folder_path` ported (trim, trailing slashes,
+  C0/DEL/C1 control-char rejection); listing is
+  `Gio.File.enumerate_children` (dotfiles skipped as the HIDDEN|SYSTEM
+  stand-in, symlink target type resolved, mtime from `time::modified` in ms);
+  `sort_stack` ported (Name = folders-first + natural compare — the
+  `StrCmpLogicalW` stand-in; Date Added/Date Modified = mtime desc then
+  name; Kind = folders-first + kind asc then name). View and sort live on
+  the entry and are edited from the dock's folder menu (Sort by
+  Name/Date Added/Date Modified/Kind, View content as Grid/Fan/List, Open,
+  Remove from Dock — `menus.rs` `Role::PinnedFolder`); clicking a folder
+  opens a popup of its contents ("(empty)" / "Folder unavailable" for the
+  two inert states, `en.rs` strings). Folders are never draggable, never
+  merge targets and never reorder anchors (`drag.rs` role filters); the pin
+  stamp carries folder id+view+sort so a menu change rebuilds via the poll.
+  Prefs gain a Folders page (path rows + Remove, "Add Folder to Dock…" via
+  `Gtk.FileChooserDialog` SELECT_FOLDER, Grid/Name defaults, exact dedup).
+  Model helpers unit-tested (21 assertions: normalization, natural compare,
+  all four sort orders); `listFolder` integration-tested under gjs against
+  a real directory (150 entries, dirs-first, null for a missing path);
+  nested shell verified with a seeded config (1 app + 1 folder): `using 2
+  dock entries (2 apps)`, dock placed, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1272,7 +1297,15 @@ no merge-target highlight while dragging (the Rust scene draws a `merge`
 ShapeVisual over `Frame.target`), the merge is offered silently; merges,
 ungroups and group creation apply via the ≤1s config-poll rebuild; the
 tile rim is a flat 0.41-alpha white line standing in for Rust's
-top-to-bottom gradient; dark glass
+top-to-bottom gradient; folders: every view (Grid/Fan/List) opens the same
+popup list — the detached glass Grid/Fan FolderStackView window has no
+GNOME counterpart yet; menu check state is a "✓ " prefix rather than native
+check marks; Date Added falls back to modification time (GLib exposes no
+reliable birth time); dotfiles are skipped as the HIDDEN|SYSTEM stand-in;
+paths match case-sensitively on Linux (Rust `eq_ignore_ascii_case`);
+dragging files out of a folder view (the Rust OLE drop) has no counterpart;
+"Open in File Explorer" is labelled "Open" and launches through
+`Gio.AppInfo.launch_default_for_uri`; dark glass
 only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary

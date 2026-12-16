@@ -335,11 +335,145 @@ function dropAdjacentSeparators(entries) {
 }
 
 /** Change stamp over the displayed entries: their ids, plus group
- * membership — a merge changes no top-level id but must rebuild. */
+ * membership and a folder's view/sort — a merge changes no top-level id but
+ * must rebuild, and so does re-sorting or re-viewing a folder (the popup
+ * reads view/sort from the entry, so a change has to regenerate it). */
 function pinStamp(apps) {
     return apps
-        .map(a => (a.group ? `${a.id}>${a.members.join(',')}` : a.id))
+        .map(a => {
+            if (a.group)
+                return `${a.id}>${a.members.join(',')}`;
+            if (a.folder)
+                return `${a.id}>${a.view}:${a.sort}`;
+            return a.id;
+        })
         .join('|');
+}
+
+// Pinned folders (muelle-config PinnedFolder {path, view, sort}, issue #176):
+// real folders pinned to the dock's right section. A folder's id IS its path;
+// it is never dragged (input.rs is_draggable is App|Group|Separator), never a
+// merge target (drag.rs scans App|Group), and never a reorder anchor. Clicking
+// opens its contents; the right-click menu sorts and views them. Windows shows
+// Grid/Fan as a detached glass window and List as a native menu; this port
+// shows all three as the same popup list (deviation — plan-linux.md §20).
+const FOLDER_VIEWS = ['fan', 'list', 'grid'];
+const FOLDER_SORTS = ['dateAdded', 'dateModified', 'kind', 'name'];
+const FOLDER_VIEW_DEFAULT = 'grid';
+const FOLDER_SORT_DEFAULT = 'name';
+const FOLDER_NAME_CHARS = 64; // folder_menu.rs NAME_CHARS
+
+/** app/folders.rs normalize_folder_path: trim, drop trailing separators,
+ * reject empty and control characters. Linux paths have no drive root, so the
+ * Windows `C:\` special case does not apply. */
+function normalizeFolderPath(path) {
+    if (typeof path !== 'string')
+        return null;
+    const trimmed = path.trim().replace(/\/+$/, '');
+    if (trimmed.length === 0)
+        return null;
+    // char::is_control: C0 (U+0000..U+001F), DEL and C1 (U+007F..U+009F).
+    for (const c of trimmed) {
+        const code = c.codePointAt(0);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
+            return null;
+    }
+    return trimmed;
+}
+
+/** The basename a folder entry is labelled with: the last path segment. */
+function folderBasename(path) {
+    return path.slice(path.lastIndexOf('/') + 1);
+}
+
+/** StrCmpLogicalW stand-in (folder.rs logical_cmp / explorer_order): digit
+ * runs compare as numbers ("2" before "10"), letters fold case (Explorer's
+ * Name order is case-insensitive), tie-break on run count. */
+function naturalCompare(a, b) {
+    const ta = a.match(/\d+|\D+/g) || [];
+    const tb = b.match(/\d+|\D+/g) || [];
+    const n = Math.min(ta.length, tb.length);
+    for (let k = 0; k < n; k++) {
+        const x = ta[k], y = tb[k];
+        const xNum = /^\d+$/.test(x), yNum = /^\d+$/.test(y);
+        if (xNum && yNum) {
+            const diff = Number(x) - Number(y);
+            if (diff !== 0)
+                return diff < 0 ? -1 : 1;
+            continue; // equal value (leading zeros fold): next run
+        }
+        const xl = x.toLowerCase(), yl = y.toLowerCase();
+        if (xl !== yl)
+            return xl < yl ? -1 : 1;
+    }
+    return ta.length - tb.length;
+}
+
+/** List a folder's contents as {name, path, isDir, kind, modified}, skipping
+ * dot-entries (the HIDDEN|SYSTEM stand-in — folder.rs list_stack). `kind` is
+ * '' for a folder, else the lowercased extension. A symlink resolves like
+ * Rust's fs::metadata (a link to a folder opens as one). Returns null when
+ * the path cannot be listed (the popup then says "Folder unavailable"). */
+function listFolder(path) {
+    try {
+        const dir = Gio.File.new_for_path(path);
+        if (!dir.query_exists(null))
+            return null;
+        const base = path.replace(/\/+$/, '');
+        const enumerable = dir.enumerate_children(
+            'standard::name,standard::type,time::modified',
+            Gio.FileQueryInfoFlags.NONE, null);
+        const items = [];
+        let child;
+        while ((child = enumerable.next_file(null))) {
+            const name = child.get_name();
+            if (name.startsWith('.'))
+                continue; // hidden (dotfiles) stand in for HIDDEN|SYSTEM
+            const itemPath = `${base}/${name}`;
+            let ftype = child.get_file_type();
+            if (ftype === Gio.FileType.SYMBOLIC_LINK) {
+                // Resolve the link's target type (Gio follows symlinks).
+                try {
+                    const link = Gio.File.new_for_path(itemPath);
+                    ftype = link.query_info('standard::type',
+                        Gio.FileQueryInfoFlags.NONE, null).get_file_type();
+                } catch (e) {
+                    ftype = Gio.FileType.UNKNOWN;
+                }
+            }
+            const isDir = ftype === Gio.FileType.DIRECTORY;
+            const mtime = child.get_modification_time().tv_sec * 1000;
+            let kind = '';
+            if (!isDir) {
+                const at = name.lastIndexOf('.');
+                if (at > 0)
+                    kind = name.slice(at + 1).toLowerCase();
+            }
+            items.push({name, path: itemPath, isDir, kind, mtime});
+        }
+        return items;
+    } catch (e) {
+        return null;
+    }
+}
+
+/** folder.rs sort_stack: Name/Kind put folders first, the date sorts put the
+ * newest first, all tie-break on the natural name. Linux has no creation time
+ * via GLib, so DateAdded falls back to modified (deviation — §20). JS sort is
+ * stable, matching Rust's sort_by. */
+function sortFolderItems(items, sort) {
+    const arr = items.slice();
+    const byName = (a, b) => naturalCompare(a.name, b.name);
+    const foldersFirst = (a, b) => (b.isDir ? 1 : 0) - (a.isDir ? 1 : 0);
+    if (sort === 'dateAdded' || sort === 'dateModified')
+        arr.sort((a, b) => (b.mtime - a.mtime) || byName(a, b));
+    else if (sort === 'kind')
+        arr.sort((a, b) => foldersFirst(a, b)
+            || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0)
+            || byName(a, b));
+    else // name (default)
+        arr.sort((a, b) => foldersFirst(a, b) || byName(a, b));
+    return arr;
 }
 
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
@@ -606,10 +740,11 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 this.add_child(tile);
                 return tile;
             }
-            const icon = new St.Icon({
-                gicon: app.gicon,
-                icon_size: this._iconSize,
-            });
+            // A pinned folder has no app gicon (Gio.File.get_icon is gone from
+            // GLib); the themed 'folder' icon stands in (Adwaita places).
+            const icon = app.folder
+                ? new St.Icon({icon_name: 'folder', icon_size: this._iconSize})
+                : new St.Icon({gicon: app.gicon, icon_size: this._iconSize});
             // Scale anchored at the screen-edge side so magnified icons grow
             // inward from the strip floor (draw.rs bottom alignment; for the
             // side docks the floor is the screen-edge side wall). The pivot
@@ -747,7 +882,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 || Math.abs(stageY - this._press.y) > DRAG_THRESHOLD) {
                 const index = this._apps.findIndex(a => a.id === this._press.id);
                 this._press = null;
-                this._startDrag(index);
+                // is_draggable is App | Group | Separator — a folder is never
+                // dragged, so the gesture is inert (no reorder, no unpin).
+                if (index >= 0 && !this._apps[index].folder)
+                    this._startDrag(index);
             }
         }
         if (!this._magnify) {
@@ -909,7 +1047,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                     if (i === this._dragIndex)
                         continue;
                     const other = this._apps[i];
-                    if (other.separator)
+                    // drag.rs merges into App | Group only — never a separator
+                    // or a pinned folder.
+                    if (other.separator || other.folder)
                         continue;
                     const r = rects[i];
                     const band = r.width * MERGE_SIDE;
@@ -928,12 +1068,13 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // pointer (centre > cursor) — equivalent to counting the others that
         // are not ahead (centre <= cursor). The <= matches Rust's tie rule:
         // an entry centred exactly on the pointer is not "ahead", so the
-        // dragged icon lands after it. Separators are candidates too (the
-        // Rust role scan counts App, Group and Separator alike).
+        // dragged icon lands after it. Separators are candidates too, but a
+        // folder is not (the Rust role scan counts App, Group and Separator
+        // only) — folders close the list and are never reordered among.
         const from = this._dragIndex;
         let to = 0;
         for (let i = 0; i < this._apps.length; i++) {
-            if (i === from)
+            if (i === from || this._apps[i].folder)
                 continue;
             const r = this._restRects[i];
             if (r.x + r.width / 2.0 <= cursor)
@@ -987,11 +1128,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // drag may have left two separators side by side: tidy like the Rust
         // on_release does. When tidying drops one, the dock list no longer
         // matches the config, so skip the in-place stamp and let the poll
-        // rebuild instead.
-        const ids = tidySeparators(this._apps.map(a => a.id));
+        // rebuild instead. Folders live in `pinnedFolders`, not `pins`, so
+        // they are left out of the persisted order (and of the stamp compare).
+        const ids = tidySeparators(this._apps.filter(a => !a.folder).map(a => a.id));
         const cfg = loadConfig();
         writeConfig({...cfg, pins: ids});
-        const current = this._apps.map(a => a.id);
+        const current = this._apps.filter(a => !a.folder).map(a => a.id);
         if (this._notifyPins && ids.length === current.length
             && ids.every((id, i) => id === current[i]))
             this._notifyPins(pinStamp(this._apps));
@@ -1012,6 +1154,11 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return; // input.rs on_click: Role::Separator does nothing
         if (app.group) {
             this._openGroupView(index);
+            return;
+        }
+        if (app.folder) {
+            // input.rs on_click Role::PinnedFolder: open the folder's contents.
+            this._openFolderView(index);
             return;
         }
         this._clickEntry(index, app.id, app.shellApp, app.appInfo);
@@ -1215,13 +1362,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         for (let i = 0; i < this._apps.length; i++) {
             const app = this._apps[i];
             let running = false;
-            try {
-                // roster.apps(): a group is running when any member is.
-                running = app.group
-                    ? app.memberApps.some(a => !!(a && a.get_windows().length > 0))
-                    : !!(app.shellApp && app.shellApp.get_windows().length > 0);
-            } catch (e) {
-                running = false;
+            if (!app.folder) {
+                try {
+                    // roster.apps(): a group is running when any member is.
+                    running = app.group
+                        ? app.memberApps.some(a => !!(a && a.get_windows().length > 0))
+                        : !!(app.shellApp && app.shellApp.get_windows().length > 0);
+                } catch (e) {
+                    running = false;
+                }
             }
             this._running[i] = running;
         }
@@ -1284,6 +1433,54 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 this._dissolveGroup(app.id);
             });
             menu.addMenuItem(ungroup);
+        } else if (app.folder) {
+            // menus.rs Role::PinnedFolder: Sort by (4) / View content as (3)
+            // / Open / Remove from Dock. The current sort and view carry a
+            // "✓ " prefix — this build's PopupMenuItem has no check-mark API
+            // (deviation, §20). Choosing one writes the config; the poll
+            // rebuilds (view/sort are in the pin stamp).
+            const labeled = (label, value, current) =>
+                (value === current ? '✓ ' : '') + label;
+            menu.addMenuItem(new PopupMenu.PopupMenuItem('Sort by',
+                {reactive: false, hover: false}));
+            for (const [label, value] of [['Name', 'name'],
+                    ['Date Added', 'dateAdded'],
+                    ['Date Modified', 'dateModified'],
+                    ['Kind', 'kind']]) {
+                const item = new PopupMenu.PopupMenuItem(
+                    labeled(label, value, app.sort));
+                item.connect('activate', () => {
+                    this._setFolderOption(app.path, 'sort', value);
+                    this._closeAppMenu();
+                });
+                menu.addMenuItem(item);
+            }
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            menu.addMenuItem(new PopupMenu.PopupMenuItem('View content as',
+                {reactive: false, hover: false}));
+            for (const [label, value] of [['Grid', 'grid'],
+                    ['Fan', 'fan'], ['List', 'list']]) {
+                const item = new PopupMenu.PopupMenuItem(
+                    labeled(label, value, app.view));
+                item.connect('activate', () => {
+                    this._setFolderOption(app.path, 'view', value);
+                    this._closeAppMenu();
+                });
+                menu.addMenuItem(item);
+            }
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const open = new PopupMenu.PopupMenuItem('Open');
+            open.connect('activate', () => {
+                this._closeAppMenu();
+                this._openPath(app.path);
+            });
+            menu.addMenuItem(open);
+            const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
+            remove.connect('activate', () => {
+                this._closeAppMenu();
+                this._unpinFolder(app.path);
+            });
+            menu.addMenuItem(remove);
         } else {
             const header = new PopupMenu.PopupMenuItem(app.name,
                                                        {reactive: false, hover: false});
@@ -1350,6 +1547,63 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         log(`muelle: group view opened for ${app.id} (${app.members.length} apps)`);
     }
 
+    /** Click on a pinned folder opens its contents (input.rs on_click
+     * Role::PinnedFolder → open_folder_stack). Windows shows Grid/Fan as a
+     * detached glass window and List as a native menu; this port shows all
+     * three as the same popup list, sorted by the folder's sort (deviation,
+     * §20). Each item opens with the desktop's default handler. An
+     * unlistable folder says "Folder unavailable", an empty one "(empty)"
+     * (folder_menu.rs), both as inert lines. */
+    _openFolderView(index) {
+        const app = this._apps[index];
+        if (!app || !app.folder)
+            return;
+        this._closeAppMenu();
+        const items = listFolder(app.path);
+        const rect = this._current.rects[index] ?? this._restRects[index];
+        const center = this._restOffset + rect.x + rect.width / 2.0;
+        const span = this._vertical ? this.get_height() : this.get_width();
+        const alignment = span > 0
+            ? Math.min(Math.max(center / span, 0.0), 1.0)
+            : 0.5;
+        const side = this._position === 'left' ? St.Side.RIGHT
+            : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
+        const menu = new PopupMenu.PopupMenu(this, alignment, side);
+        Main.uiGroup.add_actor(menu.actor);
+        if (items === null) {
+            menu.addMenuItem(new PopupMenu.PopupMenuItem('Folder unavailable',
+                {reactive: false, hover: false}));
+        } else if (items.length === 0) {
+            menu.addMenuItem(new PopupMenu.PopupMenuItem('(empty)',
+                {reactive: false, hover: false}));
+        } else {
+            for (const item of sortFolderItems(items, app.sort)) {
+                const menuItem = new PopupMenu.PopupMenuItem(
+                    shortenLabel(item.name, FOLDER_NAME_CHARS));
+                menuItem.connect('activate', () => {
+                    this._closeAppMenu();
+                    this._openPath(item.path);
+                });
+                menu.addMenuItem(menuItem);
+            }
+        }
+        this._appMenu = menu;
+        menu.open();
+        log(`muelle: folder view opened for ${app.path} ` +
+            `(${items === null ? 'unavailable' : `${items.length} items`})`);
+    }
+
+    /** Open a path with the desktop's default handler (a folder item click,
+     * or the folder's own "Open"). GLib 2.80: launch_default_for_uri(uri). */
+    _openPath(path) {
+        try {
+            Gio.AppInfo.launch_default_for_uri(
+                Gio.File.new_for_path(path).get_uri(), null);
+        } catch (e) {
+            logError(e, `muelle: could not open ${path}`);
+        }
+    }
+
     _closeAppMenu() {
         if (!this._appMenu)
             return;
@@ -1399,6 +1653,32 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         writeConfig({...cfg, pins, groups});
         log(`muelle: dissolved ${id}; ${pins.length} pins, ` +
             `${groups.length} groups left`);
+    }
+
+    // --- pinned folders ------------------------------------------------------
+
+    /** folders.rs set_folder_sort / set_folder_view: update one field of the
+     * pinned folder in the config; the poll rebuilds (view/sort are in the
+     * pin stamp). Linux paths are case-sensitive, so the lookup is exact
+     * (Rust uses eq_ignore_ascii_case — deviation, §20). */
+    _setFolderOption(path, field, value) {
+        const cfg = loadConfig();
+        const folders = cfg.pinnedFolders.map(f =>
+            f.path === path ? {...f, [field]: value} : f);
+        writeConfig({...cfg, pinnedFolders: folders});
+        log(`muelle: folder ${path} ${field} -> ${value}`);
+    }
+
+    /** folders.rs unpin_folder (CMD_PINNED_FOLDER_REMOVE): drop the folder
+     * from pinnedFolders; save only when it was there, and the poll rebuilds.
+     * Exact path match (Linux is case-sensitive — §20). */
+    _unpinFolder(path) {
+        const cfg = loadConfig();
+        const folders = cfg.pinnedFolders.filter(f => f.path !== path);
+        if (folders.length === cfg.pinnedFolders.length)
+            return; // not pinned; nothing changed
+        writeConfig({...cfg, pinnedFolders: folders});
+        log(`muelle: unpinned folder ${path}; ${folders.length} left`);
     }
 
     // --- separators -----------------------------------------------------------
@@ -1683,9 +1963,10 @@ function bareId(id) {
 /** First-run seed (app_config.rs::seed_ids): the candidate list restricted
  * to installed apps, in preference order, capped at SEED_LIMIT. Display
  * entries in roster order: apps, groups (roster.rs apps() — a group id
- * stands in the pin list, its members never appear top-level) and
- * separators, after the with_groups repair. */
-function collectApps(configuredPins, configuredGroups) {
+ * stands in the pin list, its members never appear top-level), pinned
+ * folders (rendering.rs: appended after the pin walk) and separators, after
+ * the with_groups repair. */
+function collectApps(configuredPins, configuredGroups, configuredFolders) {
     const byId = new Map();
     for (const info of Gio.AppInfo.get_all()) {
         const raw = info.get_id();
@@ -1760,6 +2041,29 @@ function collectApps(configuredPins, configuredGroups) {
             entries.push(makeApp(id));
         }
     }
+    // folders.rs / rendering.rs: pinned folders trail the pin walk (Rust:
+    // shortcuts -> folders -> downloads/Trash). They count toward appCount
+    // (a folders-only dock is deliberate content, never a reseed) and carry
+    // their view/sort for the popup menu; drag.rs keeps them out of merges
+    // and reorder anchors (handled in _dragTo/_endDrag).
+    const seenFolders = new Set();
+    for (const folder of Array.isArray(configuredFolders) ? configuredFolders : []) {
+        if (!folder || typeof folder.path !== 'string')
+            continue;
+        const path = normalizeFolderPath(folder.path);
+        if (path === null || seenFolders.has(path))
+            continue;
+        seenFolders.add(path);
+        entries.push({
+            id: path,
+            name: folderBasename(path),
+            gicon: null, appInfo: null, shellApp: null,
+            folder: true,
+            path,
+            view: FOLDER_VIEWS.includes(folder.view) ? folder.view : FOLDER_VIEW_DEFAULT,
+            sort: FOLDER_SORTS.includes(folder.sort) ? folder.sort : FOLDER_SORT_DEFAULT,
+        });
+    }
     let appCount = 0;
     for (const e of entries)
         if (!e.separator)
@@ -1798,14 +2102,17 @@ function collectApps(configuredPins, configuredGroups) {
 // --- config: ~/.config/muelle/gnome-dock.json -------------------------------
 
 // Shape written by prefs.js (kept in sync by hand; both ship from here):
-//   {pins: [ids] | null, groups: [{id, apps}], magnify: bool,
-//    range: px, stiffness: omega, iconSize: px,
+//   {pins: [ids] | null, groups: [{id, apps}], pinnedFolders: [{path, view, sort}],
+//    magnify: bool, range: px, stiffness: omega, iconSize: px,
 //    density: compact|normal|spacious, magnifiedSize: px,
 //    showIndicators: bool, showLabels: bool, position: left|right|bottom,
 //    edgeGap: 0..32 px, autoHide: bool, autoHideSpeed: smooth|normal|fast}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
 // groups mirror muelle-config DockGroup (camelCase {id, apps}); with_groups
 // mends them against the pin list on load (roster.rs).
+// pinnedFolders mirror muelle-config PinnedFolder (camelCase {path, view,
+// sort}; dock.rs): paths normalized + exact-deduped (Linux is case-
+// sensitive — Rust's eq_ignore_ascii_case is a deviation, §20).
 // position/edgeGap mirror DockPosition / dock_edge_gap (muelle-config);
 // autoHide/autoHideSpeed mirror auto_hide / dock_auto_hide_speed.
 
@@ -1835,10 +2142,36 @@ function normalizeGroups(raw) {
         .map(g => ({id: g.id, apps: g.apps.filter(a => typeof a === 'string')}));
 }
 
+/** muelle-config PinnedFolder {path, view, sort} (camelCase, dock.rs): keep
+ * the shape, drop the junk. Paths go through normalizeFolderPath (control
+ * chars rejected — folders.rs); exact-path dedup keeps the list honest
+ * (Linux paths are case-sensitive; Rust matches case-insensitively — §20). */
+function normalizeFolders(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const out = [];
+    const seen = new Set();
+    for (const f of raw) {
+        if (!f || typeof f.path !== 'string')
+            continue;
+        const path = normalizeFolderPath(f.path);
+        if (path === null || seen.has(path))
+            continue;
+        seen.add(path);
+        out.push({
+            path,
+            view: FOLDER_VIEWS.includes(f.view) ? f.view : FOLDER_VIEW_DEFAULT,
+            sort: FOLDER_SORTS.includes(f.sort) ? f.sort : FOLDER_SORT_DEFAULT,
+        });
+    }
+    return out;
+}
+
 function loadConfig() {
     const defaults = {
         pins: null,
         groups: [],
+        pinnedFolders: [],
         magnify: MAGNIFY_DEFAULT,
         range: ICON_SIZE_DEFAULT * 3.0,
         stiffness: STIFFNESS_DEFAULT,
@@ -1870,6 +2203,7 @@ function loadConfig() {
         return {
             pins: Array.isArray(raw.pins) ? raw.pins : null,
             groups: normalizeGroups(raw.groups),
+            pinnedFolders: normalizeFolders(raw.pinnedFolders),
             magnify: typeof raw.magnify === 'boolean' ? raw.magnify : defaults.magnify,
             range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
             stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
@@ -1903,7 +2237,7 @@ function loadConfig() {
 export default class MuelleExtension extends Extension {
     enable() {
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins, cfg.groups);
+        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders);
         if (apps.length === 0) {
             log('muelle: no pinned apps found; dock not added');
         } else {
@@ -1949,7 +2283,7 @@ export default class MuelleExtension extends Extension {
 
     _applyConfig() {
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins, cfg.groups);
+        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders);
         if (apps.length === 0) {
             log('muelle: no pinned apps left; dock removed');
             if (this._dock) {

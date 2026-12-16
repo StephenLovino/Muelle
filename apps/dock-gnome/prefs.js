@@ -23,6 +23,53 @@ const CONFIG_PATH = `${CONFIG_DIR}/gnome-dock.json`;
 const SEPARATOR_PREFIX = 'muelle:separator:';
 const GROUP_PREFIX = 'muelle:group:';
 
+// Mirror of extension.js (muelle-config PinnedFolder, dock.rs).
+const FOLDER_VIEWS = ['fan', 'list', 'grid'];
+const FOLDER_SORTS = ['dateAdded', 'dateModified', 'kind', 'name'];
+const FOLDER_VIEW_DEFAULT = 'grid';
+const FOLDER_SORT_DEFAULT = 'name';
+
+/** Mirror of extension.js normalizeFolderPath (folders.rs
+ * normalize_folder_path): trim, strip trailing slashes, reject empty and
+ * control characters (C0, DEL, C1). */
+function normalizeFolderPath(path) {
+    if (typeof path !== 'string')
+        return null;
+    const trimmed = path.trim().replace(/\/+$/, '');
+    if (trimmed.length === 0)
+        return null;
+    for (const c of trimmed) {
+        const code = c.codePointAt(0);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
+            return null;
+    }
+    return trimmed;
+}
+
+/** Mirror of extension.js normalizeFolders: keep {path, view, sort}, drop
+ * the junk, normalize + exact-dedup paths (Linux is case-sensitive; Rust
+ * matches case-insensitively — deviation, plan-linux.md §20). */
+function normalizeFolders(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const out = [];
+    const seen = new Set();
+    for (const f of raw) {
+        if (!f || typeof f.path !== 'string')
+            continue;
+        const path = normalizeFolderPath(f.path);
+        if (path === null || seen.has(path))
+            continue;
+        seen.add(path);
+        out.push({
+            path,
+            view: FOLDER_VIEWS.includes(f.view) ? f.view : FOLDER_VIEW_DEFAULT,
+            sort: FOLDER_SORTS.includes(f.sort) ? f.sort : FOLDER_SORT_DEFAULT,
+        });
+    }
+    return out;
+}
+
 // Mirror of extension.js.
 const SEED_CANDIDATES = [
     'org.gnome.Nautilus',
@@ -111,6 +158,9 @@ function loadConfig() {
         groups: (Array.isArray(raw.groups) ? raw.groups : [])
             .filter(g => g && typeof g.id === 'string' && Array.isArray(g.apps))
             .map(g => ({id: g.id, apps: g.apps.filter(a => typeof a === 'string')})),
+        // Round-trip pinnedFolders so saving other settings never drops them
+        // (extension.js normalizeFolders shape).
+        pinnedFolders: normalizeFolders(raw.pinnedFolders),
         magnify: typeof raw.magnify === 'boolean' ? raw.magnify : DEFAULTS.magnify,
         range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
         stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
@@ -481,8 +531,69 @@ export default class MuellePreferences extends ExtensionPreferences {
         pinsGroup.add(addButton);
 
         refreshList();
+
+        // --- Folders page ----------------------------------------------------
+        // folders.rs: pinned folders trail the dock entries; their sort/view
+        // live on the dock's folder menu, so this page only adds/removes.
+        const foldersPage = new Adw.PreferencesPage({
+            title: 'Folders',
+            icon_name: 'folder-symbolic',
+        });
+        const foldersGroup = new Adw.PreferencesGroup({
+            title: 'Pinned folders',
+            description: 'Folders shown after the pinned apps. Right-click '
+                + 'one in the dock to sort it or open it.',
+        });
+        foldersPage.add(foldersGroup);
+
+        const folderList = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 4,
+            margin_top: 6, margin_bottom: 6,
+            margin_start: 12, margin_end: 12,
+        });
+        foldersGroup.add(folderList);
+
+        const refreshFolders = () => {
+            let child = folderList.get_first_child();
+            while (child) {
+                const next = child.get_next_sibling();
+                folderList.remove(child);
+                child = next;
+            }
+            cfg.pinnedFolders.forEach((folder, i) => {
+                const row = new Gtk.Box({
+                    orientation: Gtk.Orientation.HORIZONTAL,
+                    spacing: 6,
+                });
+                const label = new Gtk.Label({
+                    label: folder.path, xalign: 0, hexpand: true,
+                    ellipsize: 3, // Pango.EllipsizeMode.END
+                });
+                label.set_tooltip_text(folder.path);
+                const remove = new Gtk.Button({
+                    icon_name: 'user-trash-symbolic',
+                    tooltip_text: 'Remove folder'});
+                remove.connect('clicked', () => {
+                    cfg.pinnedFolders.splice(i, 1);
+                    save();
+                    refreshFolders();
+                });
+                row.append(label);
+                row.append(remove);
+                folderList.append(row);
+            });
+        };
+
+        const addFolderButton = new Gtk.Button({label: 'Add Folder to Dock…'});
+        addFolderButton.connect('clicked', () =>
+            this._openFolderDialog(window, cfg, save, refreshFolders));
+        foldersGroup.add(addFolderButton);
+
+        refreshFolders();
         window.add(general);
         window.add(pinsPage);
+        window.add(foldersPage);
     }
 
     _openAddDialog(window, cfg, save, onChanged) {
@@ -578,6 +689,36 @@ export default class MuellePreferences extends ExtensionPreferences {
 
         listView.connect('activate', (_lv, position) => addSelected(position));
         refresh();
+        dialog.present();
+    }
+
+    /** folders.rs pin_folder via a folder chooser: push {path, view, sort}
+     * with the muelle-config defaults (Grid/Name); duplicates are skipped
+     * (exact path — Linux is case-sensitive, §20). */
+    _openFolderDialog(window, cfg, save, onChanged) {
+        const dialog = new Gtk.FileChooserDialog({
+            title: 'Add Folder to Dock',
+            action: Gtk.FileChooserAction.SELECT_FOLDER,
+            transient_for: window,
+            modal: true,
+        });
+        dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+        dialog.add_button('Add', Gtk.ResponseType.OK);
+        dialog.connect('response', (_d, response) => {
+            if (response === Gtk.ResponseType.OK) {
+                const file = dialog.get_file();
+                const path = file ? normalizeFolderPath(file.get_path()) : null;
+                if (path !== null
+                        && !cfg.pinnedFolders.some(f => f.path === path)) {
+                    cfg.pinnedFolders.push({
+                        path, view: FOLDER_VIEW_DEFAULT, sort: FOLDER_SORT_DEFAULT,
+                    });
+                    save();
+                    onChanged();
+                }
+            }
+            dialog.destroy();
+        });
         dialog.present();
     }
 }
