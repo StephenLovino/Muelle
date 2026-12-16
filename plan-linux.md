@@ -1195,6 +1195,36 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   Prefs label separator ids "Separator". Verified in the nested shell with
   a seeded config (3 apps + 3 separators incl. an adjacent pair):
   `using 6 dock entries (3 apps)`, dock placed, zero JS errors.
+- User groups ported (`roster.rs` `GROUP_PREFIX`): a `muelle:group:<n>` id
+  stands in the pin list like an app; its members live in the separate
+  `groups: [{id, apps}]` config field (muelle-config `DockGroup`) and never
+  appear top-level. `collectApps` runs the `with_groups` repair first
+  (unplaced groups hand their members back to the pin list, a member is
+  taken by group/separator/dup/pinned/other-group, a group id survives
+  once, `tidy_groups` gives a ≤1-member group's place to its app) — an
+  exact port — then emits group entries with the joined member names
+  ellipsized to 48 chars (`app.rs shorten`). The tile is `gfx.rs
+  group_brush` ported: inset 2%, radius 22.5%, pad 7.5%, gap 5%, 2×2 cells,
+  a fifth-or-more member turns slot 3 into a "+N−3" badge, a missing member
+  icon fills its slot; plate = the glass tint with a rim (flat stand-in for
+  the Rust gradient). Tiles magnify and pivot per edge like icons; the
+  indicator dot lights when any member runs (`roster.apps`). Click unfolds
+  the member list (a PopupMenu beside the tile); member clicks run the same
+  front-to-minimize / activate / bounce path, and a member launch bounces
+  the GROUP tile (`rendering.rs`: a group lifts by the max over its
+  members). The group menu is Open / Add Separator After / Ungroup
+  (`CMD_UNGROUP` → `dissolve`: members return in the group's place and
+  order); unpinning a group id deletes the group with it, like
+  `roster.unpin`. Drag-merge ported (`drag.rs`): held over the middle band
+  (±`MERGE_SIDE` 25% of the rect) of another pinned app or group, across
+  inside the icon band and not beyond the edge rise, offers `group_with`
+  on release (join the target group, else a new group taking the target's
+  place, target first); a group tile is never drag-removed. The rebuild key
+  is now a pin stamp (ids + group membership), so a merge that changes no
+  top-level id still rebuilds. Model helpers unit-tested against the Rust
+  semantics (21 assertions, all passing); nested shell verified with a
+  seeded config (2 apps + 2 groups incl. a 6-member badge group): `using 4
+  dock entries`, dock placed, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1229,12 +1259,20 @@ animation (instant live reorder), no Escape-cancel (`cancel_drag`; Clutter
 delivers the release to the pressing actor, so capture loss can't strand a
 drag), the removal cue measures from the actor's edge-side boundary rather
 than Rust's magnified rise, and reordering uses rest centres, not magnified
-rects; Rust's merge-to-group (`MERGE_SIDE`), explorer exclusion and
-unpinned-running reorder paths have no GNOME counterpart yet (no
-groups yet, all entries pinned); separators: Add Separator After applies
+rects; Rust's explorer exclusion and
+unpinned-running reorder paths have no GNOME counterpart yet (all entries
+pinned); separators: Add Separator After applies
 via the ≤1s config-poll rebuild rather than the Rust immediate scene
 refresh, and `add_separator_after`'s group rule (`group_of(id)` as the
-top) collapses to the entry itself until groups land; dark glass
+top) collapses to the entry itself (a group id stands in for its members
+in the pin list); groups: the unfolded view is a PopupMenu beside the tile
+rather than a detached window, so dragging a member out of the group
+(`start_group_drag`) has no counterpart — Ungroup from the menu instead;
+no merge-target highlight while dragging (the Rust scene draws a `merge`
+ShapeVisual over `Frame.target`), the merge is offered silently; merges,
+ungroups and group creation apply via the ≤1s config-poll rebuild; the
+tile rim is a flat 0.41-alpha white line standing in for Rust's
+top-to-bottom gradient; dark glass
 only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary

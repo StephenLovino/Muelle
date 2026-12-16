@@ -21,6 +21,7 @@ const CONFIG_PATH = `${CONFIG_DIR}/gnome-dock.json`;
 
 // Mirror of extension.js: separator ids stand in the pin list.
 const SEPARATOR_PREFIX = 'muelle:separator:';
+const GROUP_PREFIX = 'muelle:group:';
 
 // Mirror of extension.js.
 const SEED_CANDIDATES = [
@@ -105,6 +106,11 @@ function loadConfig() {
                               DEFAULTS.iconSize);
     return {
         pins: Array.isArray(raw.pins) ? raw.pins.slice() : null,
+        // Round-trip the groups field so saving other settings never drops
+        // group membership (extension.js normalizeGroups shape).
+        groups: (Array.isArray(raw.groups) ? raw.groups : [])
+            .filter(g => g && typeof g.id === 'string' && Array.isArray(g.apps))
+            .map(g => ({id: g.id, apps: g.apps.filter(a => typeof a === 'string')})),
         magnify: typeof raw.magnify === 'boolean' ? raw.magnify : DEFAULTS.magnify,
         range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
         stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
@@ -179,10 +185,19 @@ export default class MuellePreferences extends ExtensionPreferences {
             cfg.pins = seedPins(); // show the effective first-run set
         const save = () => saveConfig(cfg);
         const byId = new Map(installedApps().map(a => [a.id, a]));
-        // Separator ids are not installed apps: label them, don't leak the
-        // raw id into the pin list.
-        const nameOf = id => id.startsWith(SEPARATOR_PREFIX)
-            ? 'Separator' : (byId.get(id)?.name ?? id);
+        // Separator and group ids are not installed apps: label them, don't
+        // leak the raw id into the pin list. A group shows its members.
+        const groupById = new Map(cfg.groups.map(g => [g.id, g]));
+        const nameOf = id => {
+            if (id.startsWith(SEPARATOR_PREFIX))
+                return 'Separator';
+            const group = groupById.get(id);
+            if (group) {
+                const names = group.apps.map(m => byId.get(m)?.name ?? m);
+                return names.length > 0 ? names.join(', ') : id;
+            }
+            return byId.get(id)?.name ?? id;
+        };
 
         // --- Dock page (mirrors the Windows dock settings) --------------------
         const general = new Adw.PreferencesPage({
@@ -444,7 +459,11 @@ export default class MuellePreferences extends ExtensionPreferences {
                     refreshList();
                 });
                 remove.connect('clicked', () => {
-                    cfg.pins.splice(i, 1);
+                    const removed = cfg.pins.splice(i, 1)[0];
+                    // roster.unpin on a group id deletes the group with it
+                    // (members go un-pinned), mirroring the dock's menu.
+                    if (removed.startsWith(GROUP_PREFIX))
+                        cfg.groups = cfg.groups.filter(g => g.id !== removed);
                     save();
                     refreshList();
                 });

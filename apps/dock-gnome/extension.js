@@ -33,7 +33,9 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {PopupMenu} from 'resource:///org/gnome/shell/ui/popupMenu.js';
+// Namespace import, like every system extension: the call sites use
+// PopupMenu.PopupMenu / .PopupMenuItem / .PopupSeparatorMenuItem.
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 // --- model constants: apps/dock-linux/src/{app_config,scene}.rs -----------
 
@@ -167,6 +169,177 @@ function tidySeparators(ids) {
         previous = separator;
     }
     return out;
+}
+
+// User groups (roster.rs GROUP_PREFIX): a group id stands in the pin list
+// like an app; its member apps live in the separate `groups` config field
+// (muelle-config DockGroup {id, apps}, camelCase) and never appear at the
+// top level. Merging happens by dragging an app over the middle band of
+// another pinned app or group (drag.rs MERGE_SIDE); the group's menu
+// dissolves it back into the dock.
+const GROUP_PREFIX = 'muelle:group:';
+const GROUP_LABEL_CHARS = 48; // app.rs GROUP_LABEL_CHARS
+const MERGE_SIDE = 0.25; // drag.rs: the middle band that swallows a drop
+
+function isGroupId(id) {
+    return typeof id === 'string' && id.startsWith(GROUP_PREFIX);
+}
+
+/** app.rs::shorten: ellipsize to `max` characters. */
+function shortenLabel(text, max) {
+    const chars = [...text];
+    if (chars.length <= max)
+        return text;
+    return `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+/** roster.group_of: the group `app` is in, if any. */
+function groupOf(groups, app) {
+    return groups.find(g => g.apps.includes(app)) ?? null;
+}
+
+/** roster.new_group_id: the first number neither grouped nor pinned. */
+function newGroupId(pins, groups) {
+    for (let number = 1; ; number++) {
+        const id = `${GROUP_PREFIX}${number}`;
+        if (!groups.some(g => g.id === id) && !pins.includes(id))
+            return id;
+    }
+}
+
+/** roster.tidy_groups: a group left with one app gives its place to that
+ * app (when not already pinned); an empty one disappears. */
+function tidyGroups(pins, groups) {
+    let index = 0;
+    while (index < groups.length) {
+        if (groups[index].apps.length > 1) {
+            index += 1;
+            continue;
+        }
+        const [group] = groups.splice(index, 1);
+        const at = pins.indexOf(group.id);
+        const first = group.apps[0];
+        const last = first !== undefined && !pins.includes(first) ? first : null;
+        if (at >= 0 && last !== null)
+            pins[at] = last;
+        else if (at >= 0)
+            pins.splice(at, 1);
+        else if (last !== null)
+            pins.push(last);
+    }
+}
+
+/** roster.with_groups: mend what a hand-edited config can break — a group
+ * missing from the pinned list gives its apps back to the dock, an app is
+ * in one place only, and a group with fewer than two apps gives way to its
+ * app. Returns a fresh {pins, groups} pair; the inputs are untouched. */
+function withGroups(configuredPins, configuredGroups) {
+    const pins = (Array.isArray(configuredPins) ? configuredPins : []).slice();
+    const groups = [];
+    for (const group of Array.isArray(configuredGroups) ? configuredGroups : []) {
+        if (!group || typeof group.id !== 'string'
+            || !Array.isArray(group.apps))
+            continue;
+        const apps = [];
+        for (const app of group.apps) {
+            if (typeof app !== 'string')
+                continue;
+            const taken = isGroupId(app) || isSeparatorId(app)
+                || apps.includes(app) || pins.includes(app)
+                || groups.some(other => other.apps.includes(app));
+            if (!taken)
+                apps.push(app);
+        }
+        const placed = isGroupId(group.id) && pins.includes(group.id)
+            && !groups.some(other => other.id === group.id);
+        if (placed)
+            groups.push({id: group.id, apps});
+        else
+            pins.push(...apps);
+    }
+    // A group id in the pinned list survives only with its group, once.
+    const seen = [];
+    const kept = pins.filter(id => {
+        if (!isGroupId(id))
+            return true;
+        const keep = groups.some(g => g.id === id) && !seen.includes(id);
+        seen.push(id);
+        return keep;
+    });
+    tidyGroups(kept, groups);
+    return {pins: kept, groups};
+}
+
+/** roster.group_with: put `app` in a group with `target` — into `target`
+ * when it is a group, else into a new group that takes `target`'s place,
+ * `target` first. Returns the group id, or null (nothing changed) when
+ * they cannot be grouped. */
+function groupWith(pins, groups, app, target) {
+    if (app === target
+        || groups.some(g => g.id === app)
+        || isSeparatorId(app) || isSeparatorId(target)
+        || !pins.includes(target))
+        return null;
+    const at = pins.indexOf(app);
+    if (at >= 0)
+        pins.splice(at, 1);
+    for (const group of groups)
+        group.apps = group.apps.filter(member => member !== app);
+    let id;
+    if (groups.some(g => g.id === target)) {
+        id = target;
+    } else {
+        id = newGroupId(pins, groups);
+        const tAt = pins.indexOf(target);
+        if (tAt >= 0)
+            pins[tAt] = id;
+        groups.push({id, apps: [target]});
+    }
+    const group = groups.find(g => g.id === id);
+    group.apps.push(app);
+    tidyGroups(pins, groups);
+    tidySeparators(pins);
+    return id;
+}
+
+/** roster.dissolve: a group's apps go back to the dock, in its place and in
+ * its order (menus.rs CMD_UNGROUP — "Ungroup"). */
+function dissolveGroup(pins, groups, id) {
+    const at = groups.findIndex(g => g.id === id);
+    if (at < 0)
+        return;
+    const [group] = groups.splice(at, 1);
+    const pAt = pins.indexOf(id);
+    if (pAt >= 0) {
+        pins.splice(pAt, 1);
+        pins.splice(pAt, 0, ...group.apps);
+    } else {
+        pins.push(...group.apps);
+    }
+}
+
+/** display_apps.rs filter_entries: two separators in a row show as one and
+ * a trailing separator is dropped (tidy_separators covers the mutations;
+ * this is the render-level net for hand-edited configs). */
+function dropAdjacentSeparators(entries) {
+    const shown = [];
+    for (const entry of entries) {
+        if (entry.separator && shown.length > 0
+            && shown[shown.length - 1].separator)
+            continue;
+        shown.push(entry);
+    }
+    if (shown.length > 0 && shown[shown.length - 1].separator)
+        shown.pop();
+    return shown;
+}
+
+/** Change stamp over the displayed entries: their ids, plus group
+ * membership — a merge changes no top-level id but must rebuild. */
+function pinStamp(apps) {
+    return apps
+        .map(a => (a.group ? `${a.id}>${a.members.join(',')}` : a.id))
+        .join('|');
 }
 
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
@@ -366,6 +539,73 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 this.add_child(line);
                 return line;
             }
+            if (app.group) {
+                // Group tile (gfx.rs::group_brush): a rounded plate holding
+                // up to four member icons in a 2x2 grid; a fifth-or-more
+                // member turns the last slot into a "+N" badge. Metrics are
+                // fractions of the icon size, ported from group_brush.
+                const tile = new St.Widget({style_class: 'muelle-group-tile'});
+                const size = this._iconSize;
+                const inset = size * 0.02;
+                const side = size - 2 * inset;
+                const radius = side * 0.225;
+                const pad = side * 0.075;
+                const slotGap = side * 0.05;
+                const cell = (side - 2 * pad - slotGap) / 2;
+                tile.set_style(`border-radius: ${radius}px;`);
+                tile.set_size(size, size);
+                const slotAt = index => ({
+                    x: inset + pad + (index % 2) * (cell + slotGap),
+                    y: inset + pad + Math.floor(index / 2) * (cell + slotGap),
+                });
+                const count = app.members.length;
+                const shown = Math.min(count, count > 4 ? 3 : 4);
+                for (let index = 0; index < shown; index++) {
+                    const at = slotAt(index);
+                    const gicon = app.memberGicons[index];
+                    if (gicon) {
+                        const icon = new St.Icon({gicon, icon_size: cell});
+                        icon.set_position(at.x, at.y);
+                        tile.add_child(icon);
+                    } else {
+                        // assets.rs: a member without an icon fills its slot.
+                        const slot = new St.Widget({style_class: 'muelle-group-slot'});
+                        slot.set_size(cell, cell);
+                        slot.set_position(at.x, at.y);
+                        tile.add_child(slot);
+                    }
+                }
+                if (count > 4) {
+                    // The fourth slot becomes the "+N" badge: the slot fill,
+                    // then the ink text centered over it (measured like the
+                    // hover label — ClutterText computes its preferred size
+                    // from the layout, no allocation needed).
+                    const at = slotAt(3);
+                    const slot = new St.Widget({style_class: 'muelle-group-slot'});
+                    slot.set_size(cell, cell);
+                    slot.set_position(at.x, at.y);
+                    tile.add_child(slot);
+                    const badge = new St.Label({
+                        text: `+${count - 3}`,
+                        style_class: 'muelle-group-badge',
+                    });
+                    badge.set_style(`font-size: ${cell * 0.5}px;`);
+                    const [nw, nh] = badge.get_preferred_size();
+                    badge.set_position(at.x + (cell - nw) / 2,
+                                        at.y + (cell - nh) / 2);
+                    tile.add_child(badge);
+                }
+                // Same pivot as icons: magnified tiles grow inward from the
+                // strip floor.
+                if (this._position === 'left')
+                    tile.set_pivot_point(0, 0);
+                else if (this._position === 'right')
+                    tile.set_pivot_point(1, 0);
+                else
+                    tile.set_pivot_point(0, 1);
+                this.add_child(tile);
+                return tile;
+            }
             const icon = new St.Icon({
                 gicon: app.gicon,
                 icon_size: this._iconSize,
@@ -432,6 +672,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._press = null; // {id, x, y} in stage coords
         this._dragIndex = -1;
         this._dragRemoving = false;
+        this._dragMerge = null; // entry id the drag hovers for a group merge
         this._notifyPins = null; // set by the extension; avoids a rebuild
 
         this.connect('enter-event', this._onEnter.bind(this));
@@ -619,6 +860,18 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._bounceIndex = -1;
         this._dragIndex = index;
         this._dragRemoving = false;
+        this._dragMerge = null;
+    }
+
+    /** Pointer distance across the strip, positive inward from the screen
+     * edge — dock space v (frame.rs): Left measures from the actor's left,
+     * Right from its right, Bottom from its bottom. */
+    _acrossFromEdge(stageX, stageY) {
+        if (this._position === 'left')
+            return stageX - this._stageX;
+        if (this._position === 'right')
+            return this._dockHeight - (stageX - this._stageX);
+        return this._dockHeight - (stageY - this._stageY);
     }
 
     /** Pointer distance beyond the screen-edge side of the dock; positive
@@ -632,10 +885,44 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _dragTo(stageX, stageY) {
-        this._dragRemoving = this._outsideDistance(stageX, stageY)
-            > REMOVE_DISTANCE * this._iconSize;
+        const dragApp = this._apps[this._dragIndex];
+        // drag.rs: removing = pinned && above && !group && !from_group — a
+        // group tile never leaves the dock this way (it is ungrouped from
+        // its menu).
+        this._dragRemoving = !!dragApp && !dragApp.group
+            && this._outsideDistance(stageX, stageY)
+               > REMOVE_DISTANCE * this._iconSize;
+        this._dragMerge = null;
         if (this._dragRemoving)
             return;
+        const cursor = this._localAlong(stageX, stageY) - this._restOffset;
+        // Merge (drag.rs::drag_to + group_drop_contains): held over the
+        // middle band of another pinned app or group — the pointer inside
+        // the icon band across the strip and not far beyond the screen edge
+        // — the dragged app joins it on release instead of reordering.
+        if (dragApp && !dragApp.group && !dragApp.separator) {
+            const across = this._acrossFromEdge(stageX, stageY);
+            const rise = this._iconSize * (this._maxScale - 1.0);
+            if (across >= -rise) {
+                const rects = this._current.rects;
+                for (let i = 0; i < this._apps.length; i++) {
+                    if (i === this._dragIndex)
+                        continue;
+                    const other = this._apps[i];
+                    if (other.separator)
+                        continue;
+                    const r = rects[i];
+                    const band = r.width * MERGE_SIDE;
+                    if (cursor >= r.x + band && cursor <= r.x + r.width - band
+                        && across >= r.y && across < r.y + r.height) {
+                        this._dragMerge = other.id;
+                        break;
+                    }
+                }
+                if (this._dragMerge !== null)
+                    return; // no live reorder while a merge is offered
+            }
+        }
         // Live reorder (roster.pin_before semantics): the dragged icon lands
         // before the first other entry whose rest centre is ahead of the
         // pointer (centre > cursor) — equivalent to counting the others that
@@ -643,7 +930,6 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // an entry centred exactly on the pointer is not "ahead", so the
         // dragged icon lands after it. Separators are candidates too (the
         // Rust role scan counts App, Group and Separator alike).
-        const cursor = this._localAlong(stageX, stageY) - this._restOffset;
         const from = this._dragIndex;
         let to = 0;
         for (let i = 0; i < this._apps.length; i++) {
@@ -673,11 +959,28 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     _endDrag() {
         const app = this._apps[this._dragIndex];
         const removing = this._dragRemoving;
+        const merge = this._dragMerge;
         this._dragIndex = -1;
         this._dragRemoving = false;
+        this._dragMerge = null;
         if (removing && app) {
             // Unpin like the context menu: the config poll rebuilds.
             this._removePin(app.id);
+            return;
+        }
+        if (merge && app && !app.group && !app.separator) {
+            // drag.rs on_release: the dragged app joins the merge target —
+            // into it when it is a group, else a new group taking the
+            // target's place. The pins and groups both changed, so there is
+            // no in-place stamp: the config poll rebuilds (≤1 s).
+            const cfg = loadConfig();
+            const {pins, groups} = withGroups(cfg.pins, cfg.groups);
+            const id = groupWith(pins, groups, app.id, merge);
+            if (id) {
+                writeConfig({...cfg, pins, groups});
+                log(`muelle: grouped ${app.id} with ${merge} -> ${id}`);
+            }
+            this._updateGeometry();
             return;
         }
         // Persist the order reached (Windows save_settings on release). The
@@ -691,7 +994,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const current = this._apps.map(a => a.id);
         if (this._notifyPins && ids.length === current.length
             && ids.every((id, i) => id === current[i]))
-            this._notifyPins(ids);
+            this._notifyPins(pinStamp(this._apps));
         this._updateGeometry();
     }
 
@@ -699,23 +1002,36 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
      * window is focused minimizes when clicked again (click-front-to-
      * minimize); a running app focuses its newest window (Dash semantics:
      * open_new_window alone can ask for a second window while it runs); a
-     * not-running app launches and bounces. */
+     * not-running app launches and bounces. A group tile instead unfolds
+     * its members (input.rs on_click Role::Group). */
     _clickApp(index) {
         const app = this._apps[index];
         if (!app)
             return;
         if (app.separator)
             return; // input.rs on_click: Role::Separator does nothing
+        if (app.group) {
+            this._openGroupView(index);
+            return;
+        }
+        this._clickEntry(index, app.id, app.shellApp, app.appInfo);
+    }
+
+    /** Click on one app — a top-level entry or a group member (groups.rs
+     * click_app). The bounce rides on the entry that owns the click: a
+     * member launched from the unfolded view bounces its GROUP tile, since
+     * rendering.rs lifts a group by the max over its members. */
+    _clickEntry(bounceIndex, id, shellApp, appInfo) {
         let windows = [];
         try {
-            windows = app.shellApp ? app.shellApp.get_windows() : [];
+            windows = shellApp ? shellApp.get_windows() : [];
         } catch (e) {
-            logError(e, `muelle: window query failed for ${app.id}`);
+            logError(e, `muelle: window query failed for ${id}`);
         }
         if (windows.length > 0) {
             const focus = global.display.get_focus_window();
             if (focus && windows.includes(focus)) {
-                log(`muelle: minimize ${app.id} (front app clicked)`);
+                log(`muelle: minimize ${id} (front app clicked)`);
                 try {
                     focus.minimize(global.get_current_time());
                 } catch (e) {
@@ -723,28 +1039,28 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 }
                 return;
             }
-            log(`muelle:dbg launch ${app.id} running=${windows.length}`);
             windows[windows.length - 1].activate(global.get_current_time());
             return;
         }
-        this._startBounce(index);
-        this._launchApp(app);
+        this._startBounce(bounceIndex);
+        this._launch(id, shellApp, appInfo);
     }
 
-    _launchApp(app) {
+    _launch(id, shellApp, appInfo) {
         try {
-            if (app.shellApp) {
-                app.shellApp.open_new_window(-1);
+            if (shellApp) {
+                shellApp.open_new_window(-1);
                 return;
             }
         } catch (e) {
-            logError(e, `muelle: shell launch failed for ${app.id}`);
+            logError(e, `muelle: shell launch failed for ${id}`);
         }
         // Fallback: GLib 2.80 g_app_info_launch(files, context|null).
         try {
-            app.appInfo.launch([], null);
+            if (appInfo)
+                appInfo.launch([], null);
         } catch (e) {
-            logError(e, `muelle: launch failed for ${app.id}`);
+            logError(e, `muelle: launch failed for ${id}`);
         }
     }
 
@@ -900,7 +1216,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             const app = this._apps[i];
             let running = false;
             try {
-                running = !!(app.shellApp && app.shellApp.get_windows().length > 0);
+                // roster.apps(): a group is running when any member is.
+                running = app.group
+                    ? app.memberApps.some(a => !!(a && a.get_windows().length > 0))
+                    : !!(app.shellApp && app.shellApp.get_windows().length > 0);
             } catch (e) {
                 running = false;
             }
@@ -939,6 +1258,32 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 this._closeAppMenu();
             });
             menu.addMenuItem(remove);
+        } else if (app.group) {
+            // menus.rs Role::Group: Open, sep, [Add Separator After],
+            // Ungroup. (Windows adds this row only when the app is not in a
+            // group already — the group entry IS the top-level item here.)
+            const open = new PopupMenu.PopupMenuItem('Open');
+            open.connect('activate', () => {
+                this._closeAppMenu();
+                this._openGroupView(index);
+            });
+            menu.addMenuItem(open);
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            if (this._canAddSeparatorAfter(index)) {
+                const separator = new PopupMenu.PopupMenuItem(
+                    'Add Separator After');
+                separator.connect('activate', () => {
+                    this._addSeparatorAfter(index);
+                    this._closeAppMenu();
+                });
+                menu.addMenuItem(separator);
+            }
+            const ungroup = new PopupMenu.PopupMenuItem('Ungroup');
+            ungroup.connect('activate', () => {
+                this._closeAppMenu();
+                this._dissolveGroup(app.id);
+            });
+            menu.addMenuItem(ungroup);
         } else {
             const header = new PopupMenu.PopupMenuItem(app.name,
                                                        {reactive: false, hover: false});
@@ -971,6 +1316,40 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         menu.open();
     }
 
+    /** The unfolded group (groups.rs::open_group_view): the member apps
+     * beside the tile, click launches one (a focused member's window
+     * minimizes, matching click_app). Windows detaches a real window and
+     * supports dragging a member out of it; the GNOME popup closes on
+     * select or dismiss instead, so drag-out stays in the group's menu
+     * (deviation — see plan-linux.md §20). */
+    _openGroupView(index) {
+        const app = this._apps[index];
+        if (!app || !app.group)
+            return;
+        this._closeAppMenu();
+        const rect = this._current.rects[index] ?? this._restRects[index];
+        const center = this._restOffset + rect.x + rect.width / 2.0;
+        const span = this._vertical ? this.get_height() : this.get_width();
+        const alignment = span > 0
+            ? Math.min(Math.max(center / span, 0.0), 1.0)
+            : 0.5;
+        const side = this._position === 'left' ? St.Side.RIGHT
+            : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
+        const menu = new PopupMenu.PopupMenu(this, alignment, side);
+        Main.uiGroup.add_actor(menu.actor);
+        app.members.forEach((member, k) => {
+            const item = new PopupMenu.PopupMenuItem(app.memberNames[k]);
+            item.connect('activate', () => {
+                this._closeAppMenu();
+                this._clickEntry(index, member, app.memberApps[k], null);
+            });
+            menu.addMenuItem(item);
+        });
+        this._appMenu = menu;
+        menu.open();
+        log(`muelle: group view opened for ${app.id} (${app.members.length} apps)`);
+    }
+
     _closeAppMenu() {
         if (!this._appMenu)
             return;
@@ -1001,8 +1380,25 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             ? cfg.pins
             : this._apps.map(a => a.id);
         const pins = tidySeparators(effective.filter(p => p !== id));
-        writeConfig({...cfg, pins});
+        // roster.unpin on a group id deletes the group with it — keeping
+        // the group would let the with_groups repair re-pin its members.
+        const groups = isGroupId(id)
+            ? cfg.groups.filter(g => g.id !== id)
+            : cfg.groups;
+        writeConfig({...cfg, pins, groups});
         log(`muelle: removed pin ${id}; ${pins.length} left`);
+    }
+
+    /** menus.rs CMD_UNGROUP ("Ungroup"): roster.dissolve — the group's apps
+     * go back to the dock, in the group's place and in order. The config
+     * poll rebuilds the dock from the new shape. */
+    _dissolveGroup(id) {
+        const cfg = loadConfig();
+        const {pins, groups} = withGroups(cfg.pins, cfg.groups);
+        dissolveGroup(pins, groups, id);
+        writeConfig({...cfg, pins, groups});
+        log(`muelle: dissolved ${id}; ${pins.length} pins, ` +
+            `${groups.length} groups left`);
     }
 
     // --- separators -----------------------------------------------------------
@@ -1278,17 +1674,24 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
 
 // --- pins --------------------------------------------------------------------
 
+/** Bare desktop id: Gio ids and hand-written configs carry the `.desktop`
+ * suffix; the seed list, the roster and the Rust DesktopIndex use bare ids. */
+function bareId(id) {
+    return id.endsWith('.desktop') ? id.slice(0, -8) : id;
+}
+
 /** First-run seed (app_config.rs::seed_ids): the candidate list restricted
- * to installed apps, in preference order, capped at SEED_LIMIT. */
-function collectApps(configuredPins) {
+ * to installed apps, in preference order, capped at SEED_LIMIT. Display
+ * entries in roster order: apps, groups (roster.rs apps() — a group id
+ * stands in the pin list, its members never appear top-level) and
+ * separators, after the with_groups repair. */
+function collectApps(configuredPins, configuredGroups) {
     const byId = new Map();
     for (const info of Gio.AppInfo.get_all()) {
         const raw = info.get_id();
         if (!raw)
             continue;
-        // Gio ids carry the `.desktop` suffix; the seed list (and the Rust
-        // DesktopIndex) uses bare ids, so normalize before matching.
-        const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
+        const id = bareId(raw);
         if (!byId.has(id))
             byId.set(id, info);
     }
@@ -1304,31 +1707,57 @@ function collectApps(configuredPins) {
             shellApp: Shell.AppSystem.get_default().lookup_app(`${id}.desktop`),
         };
     };
-    // Walk the pin list in order: separators stand in the pinned list
-    // exactly where the user put them (roster.rs), interleaved with apps.
+    const {pins, groups} = withGroups(configuredPins, configuredGroups);
+    // Walk the repaired pin list in order: separators and group ids stand
+    // in the pinned list exactly where the user put them (roster.rs).
     const entries = [];
     const seen = new Set();
-    if (Array.isArray(configuredPins)) {
-        for (const pin of configuredPins) {
-            if (typeof pin !== 'string')
+    for (const pin of pins) {
+        if (typeof pin !== 'string')
+            continue;
+        if (isSeparatorId(pin)) {
+            if (seen.has(pin))
                 continue;
-            if (isSeparatorId(pin)) {
-                if (seen.has(pin))
-                    continue;
-                seen.add(pin);
-                entries.push({
-                    id: pin,
-                    name: null, gicon: null,
-                    appInfo: null, shellApp: null,
-                    separator: true,
-                });
+            seen.add(pin);
+            entries.push({
+                id: pin,
+                name: null, gicon: null,
+                appInfo: null, shellApp: null,
+                separator: true,
+            });
+            continue;
+        }
+        const group = groups.find(g => g.id === pin);
+        if (group) {
+            if (seen.has(pin))
                 continue;
-            }
-            const id = pin.endsWith('.desktop') ? pin.slice(0, -8) : pin;
-            if (byId.has(id) && !seen.has(id)) {
-                seen.add(id);
-                entries.push(makeApp(id));
-            }
+            seen.add(pin);
+            const members = [...new Set(group.apps.map(bareId))]
+                .filter(m => !seen.has(m));
+            for (const m of members)
+                seen.add(m);
+            const names = members.map(m =>
+                byId.has(m) ? byId.get(m).get_display_name() ?? m : m);
+            entries.push({
+                id: pin,
+                name: shortenLabel(names.join(', '), GROUP_LABEL_CHARS),
+                gicon: null, appInfo: null, shellApp: null,
+                group: true,
+                members,
+                // Tiles and the unfolded view draw every member, not only
+                // the four on the tile (assets.rs).
+                memberNames: names,
+                memberGicons: members.map(m =>
+                    byId.has(m) ? byId.get(m).get_icon() : null),
+                memberApps: members.map(m =>
+                    Shell.AppSystem.get_default().lookup_app(`${m}.desktop`)),
+            });
+            continue;
+        }
+        const id = bareId(pin);
+        if (byId.has(id) && !seen.has(id)) {
+            seen.add(id);
+            entries.push(makeApp(id));
         }
     }
     let appCount = 0;
@@ -1336,7 +1765,7 @@ function collectApps(configuredPins) {
         if (!e.separator)
             appCount++;
     if (appCount === 0) {
-        if (Array.isArray(configuredPins) && configuredPins.length === 0) {
+        if (pins.length === 0 && Array.isArray(configuredPins)) {
             // The user removed every pin on purpose: an empty dock is the
             // honest answer, not a surprise reseed.
             log('muelle: all pins removed; dock stays empty');
@@ -1347,7 +1776,7 @@ function collectApps(configuredPins) {
             // (removing apps never strips separators in roster.rs), so keep
             // them rather than reseeding.
             log(`muelle: keeping ${entries.length} separator(s), no apps`);
-            return entries;
+            return dropAdjacentSeparators(entries);
         }
         log('muelle: no configured pin is installed; falling back to seed');
     }
@@ -1363,17 +1792,20 @@ function collectApps(configuredPins) {
         return entries;
     }
     log(`muelle: using ${entries.length} dock entries (${appCount} apps)`);
-    return entries;
+    return dropAdjacentSeparators(entries);
 }
 
 // --- config: ~/.config/muelle/gnome-dock.json -------------------------------
 
 // Shape written by prefs.js (kept in sync by hand; both ship from here):
-//   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega,
-//    iconSize: px, density: compact|normal|spacious, magnifiedSize: px,
+//   {pins: [ids] | null, groups: [{id, apps}], magnify: bool,
+//    range: px, stiffness: omega, iconSize: px,
+//    density: compact|normal|spacious, magnifiedSize: px,
 //    showIndicators: bool, showLabels: bool, position: left|right|bottom,
 //    edgeGap: 0..32 px, autoHide: bool, autoHideSpeed: smooth|normal|fast}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
+// groups mirror muelle-config DockGroup (camelCase {id, apps}); with_groups
+// mends them against the pin list on load (roster.rs).
 // position/edgeGap mirror DockPosition / dock_edge_gap (muelle-config);
 // autoHide/autoHideSpeed mirror auto_hide / dock_auto_hide_speed.
 
@@ -1393,9 +1825,20 @@ function writeConfig(cfg) {
     }
 }
 
+/** muelle-config DockGroup {id, apps} (camelCase): keep the shape, drop the
+ * junk; with_groups mends the semantics. */
+function normalizeGroups(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    return raw
+        .filter(g => g && typeof g.id === 'string' && Array.isArray(g.apps))
+        .map(g => ({id: g.id, apps: g.apps.filter(a => typeof a === 'string')}));
+}
+
 function loadConfig() {
     const defaults = {
         pins: null,
+        groups: [],
         magnify: MAGNIFY_DEFAULT,
         range: ICON_SIZE_DEFAULT * 3.0,
         stiffness: STIFFNESS_DEFAULT,
@@ -1426,6 +1869,7 @@ function loadConfig() {
                                   ICON_SIZE_DEFAULT);
         return {
             pins: Array.isArray(raw.pins) ? raw.pins : null,
+            groups: normalizeGroups(raw.groups),
             magnify: typeof raw.magnify === 'boolean' ? raw.magnify : defaults.magnify,
             range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
             stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
@@ -1459,7 +1903,7 @@ function loadConfig() {
 export default class MuelleExtension extends Extension {
     enable() {
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins);
+        const apps = collectApps(cfg.pins, cfg.groups);
         if (apps.length === 0) {
             log('muelle: no pinned apps found; dock not added');
         } else {
@@ -1472,14 +1916,14 @@ export default class MuelleExtension extends Extension {
 
     _addDock(apps, cfg) {
         const monitor = Main.layoutManager.primaryMonitor;
-        this._pinKey = apps.map(a => a.id).join('\u0000');
+        this._pinKey = pinStamp(apps);
         this._metricsKey = [cfg.iconSize, cfg.density, cfg.magnifiedSize,
                             cfg.position].join('|');
         this._dock = new MuelleDock(apps, cfg, monitor.index);
-        this._dock._notifyPins = ids => {
+        this._dock._notifyPins = stamp => {
             // A drag persist reordered the pins: keep the stamp matching so
             // the config poll applies in place instead of rebuilding.
-            this._pinKey = ids.join('\u0000');
+            this._pinKey = stamp;
         };
         this._placeDock(monitor);
         Main.layoutManager.addChrome(this._dock, {
@@ -1505,7 +1949,7 @@ export default class MuelleExtension extends Extension {
 
     _applyConfig() {
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins);
+        const apps = collectApps(cfg.pins, cfg.groups);
         if (apps.length === 0) {
             log('muelle: no pinned apps left; dock removed');
             if (this._dock) {
@@ -1519,7 +1963,7 @@ export default class MuelleExtension extends Extension {
             this._addDock(apps, cfg);
             return;
         }
-        const key = apps.map(a => a.id).join('\u0000');
+        const key = pinStamp(apps);
         const metrics = [cfg.iconSize, cfg.density, cfg.magnifiedSize,
                          cfg.position].join('|');
         if (key !== this._pinKey || metrics !== this._metricsKey) {

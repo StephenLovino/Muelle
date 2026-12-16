@@ -31,3 +31,27 @@
 .muelle-separator {
     background-color: rgba(255, 255, 255, 0.251);
 }
+
+/* Group tile plate (gfx.rs::group_brush, scene.rs dark Standard theme):
+   the glass tint rgba(28, 28, 30, 82) as the fill, a 1px rim. The Rust rim
+   is a top-to-bottom gradient (rgba(255,255,255,150) -> rgba(255,255,255,
+   30)); a flat 0.41 alpha stands in for it (deviation — plan-linux.md
+   §20). The border-radius scales with the icon size, so it is set inline
+   per instance in extension.js, not here. */
+.muelle-group-tile {
+    background-color: rgba(28, 28, 30, 0.322);
+    border: 1px solid rgba(255, 255, 255, 0.41);
+}
+
+/* Empty member slot and the "+N" badge fill: the dark-theme slot colour
+   rgba(255, 255, 255, 22). The badge's ink is the dark-theme text colour
+   rgba(245, 248, 252, 245); its font size scales with the cell, so that is
+   inline too. */
+.muelle-group-slot {
+    background-color: rgba(255, 255, 255, 0.086);
+}
+
+/* "+N" badge ink over the slot fill (scene.rs dark-theme text colour). */
+.muelle-group-badge {
+    color: rgba(245, 248, 252, 0.961);
+}
