@@ -238,11 +238,16 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return Clutter.EVENT_PROPAGATE;
         this._spring.target = 1.0;
         this._startTicks();
-        return Clutter.EVENT_STOP;
+        // Clutter enforces PROPAGATE for enter/leave handlers (runtime check
+        // in clutter_actor_event); STOP there only logs warnings.
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _onMotion(actor, event) {
-        const [x] = this.transform_stage_point(event.get_stage_x(), event.get_stage_y());
+        // GNOME 46 removed Clutter.Event.get_stage_x/get_stage_y; the
+        // replacement get_position() yields [x, y] in stage coordinates.
+        const [stageX, stageY] = event.get_position();
+        const [x] = this.transform_stage_point(stageX, stageY);
         this._cursor = x;
         if (!this._dbgMotion) {
             this._dbgMotion = true;
@@ -252,7 +257,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return Clutter.EVENT_PROPAGATE;
         this._spring.target = 1.0;
         this._startTicks();
-        return Clutter.EVENT_STOP;
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _onLeave() {
@@ -263,7 +268,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return Clutter.EVENT_PROPAGATE;
         this._spring.target = 0.0;
         this._startTicks();
-        return Clutter.EVENT_STOP;
+        return Clutter.EVENT_PROPAGATE;
     }
 
     _onPress(actor, event) {
@@ -321,6 +326,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return;
         this._lastTick = GLib.get_monotonic_time();
         this._timeline = new Clutter.Timeline({duration: 16, repeat_count: -1});
+        // A timeline without an actor attached cannot start (clutter runtime
+        // check); bind it to the dock so new-frame ticks flow.
+        this._timeline.actor = this;
         this._timelineId = this._timeline.connect('new-frame', () => this._onTick());
         this._timeline.start();
     }
