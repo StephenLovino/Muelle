@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Mail (PWA)
+Exec=/opt/google/chrome/chrome --app-id=abc123 --user-data-dir=/home/x/.config/google-chrome
+Icon=chrome-abc123
+StartupWMClass=crx_abc123

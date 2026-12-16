@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox Web Browser
+Exec=/snap/firefox/current/usr/lib/firefox/firefox %u
+Icon=/snap/firefox/current/usr/share/hunspell/icons/hicolor/256x256/apps/firefox.svg
+X-Snap-Ignored=1

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GIMP
+GenericName=Image Editor
+Exec=gimp-2.10 %U
+Icon=org.gimp.GIMP
+StartupWMClass=Gimp
+Categories=Graphics;RasterGraphics;

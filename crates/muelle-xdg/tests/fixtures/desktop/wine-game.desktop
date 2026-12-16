@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Retro Game
+Exec=env WINEPREFIX=/home/x/.wine wine /home/x/.wine/drive_c/games/retro.exe
+Icon=retro

@@ -1025,6 +1025,8 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 | D-11 | Panel takeover is opt-in; non-persistent mechanism preferred | 14.1 |
 | D-12 | Spike gating via `#[path]` wrapper bins (a bin cannot compile empty) | 7.3 |
 | D-13 | Settings backend fully Windows-gated in Phase 0; the platform split lands with Phases 1/5 | 5.8, 7.3 |
+| D-14 | `muelle-xdg` ships base dirs, desktop entries, Exec, icon themes and the matcher first; Trash, user-dirs, recently-used and autostart land with Phases 4–5 | 7.2 |
+| D-15 | The search hotkey keeps its Windows VK representation until Phase 8; the platform-neutral migration waits for the search port | 7.5 |
 
 ---
 
@@ -1044,6 +1046,22 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 - CI: `check-linux` job added (fmt, clippy, tests on ubuntu-latest). The Windows job is unchanged.
 
 **Not done yet in Phase 0**: spikes (a)–(g) and their results here; D-01…D-11 confirmations; Windows CI approval of the gating diff; `muelle-xdg` (Phase 1).
+
+### Phase 1 (partial) — `muelle-xdg` and XDG config paths, 2026-12-16
+
+**Done**
+
+- `crates/muelle-xdg` created, pure Rust with no dependencies, so Windows CI tests it too (§7.2):
+  - `base_dirs`: the XDG Base Directory paths plus the applications/icon search folders, Flatpak and Snap export dirs included; Muelle's own `muelle/` cache, state and config folders.
+  - `desktop_entry`: lenient Desktop Entry 1.5 parsing — localized keys (`LANGUAGE`/`LANG` chain), lists, `Desktop Action` groups, `NoDisplay`/`Hidden`/`OnlyShowIn`/`NotShowIn` against `$XDG_CURRENT_DESKTOP` (colon-separated), `Type` required per spec.
+  - `exec`: the `Exec` parser (quotes, escapes) and field-code expansion (`%c`, `%k`, `%i`, argument codes expand to nothing at dock launch); `accepts_arguments` feeds the Phase 5 drag-and-drop gate.
+  - `icon_theme`: theme chain with `Inherits` ending at `hicolor`, size preference exact → larger → smaller → `scalable`, context folders per spec, `/usr/share/pixmaps` fallback, absolute paths and `file://` URIs, theme name from `kdeglobals`/`settings.ini` as the file-based fallback to the portal.
+  - `matcher`: the §7.7 order — ID (with reverse-DNS tail), `StartupWMClass`, case/`-`/`_` variants, Snap and Flatpak ids via the export folders, `Exec` basename (Wine/Proton `.exe` aware), `/proc/<pid>/exe`. `MatchReason` tells Settings and diagnostics how a window was grouped.
+- Fixtures for Steam, Chromium PWA, Flatpak id, Snap `name_app`, Electron with a wrong id and Wine; a robustness pass parses every `.desktop` file on the test machine.
+- `muelle-config`: `default_path()` is now `%APPDATA%\Muelle` on Windows and `$XDG_CONFIG_HOME/muelle/config.json` on Linux (§7.5); `migrate_legacy_folder` is Windows-only. The schema stays shared; no Windows behavior changed.
+- 43 tests in `muelle-xdg` (32 unit + 11 integration) plus the existing 71 config tests pass on Linux; `muelle-xdg` also compiles for `x86_64-pc-windows-msvc`.
+
+**Deferred**: Trash, `user-dirs.dirs`, `recently-used.xbel` and autostart parsing (D-14, they land with Phases 4–5); the search hotkey migration (D-15, Phase 8).
 
 ---
 

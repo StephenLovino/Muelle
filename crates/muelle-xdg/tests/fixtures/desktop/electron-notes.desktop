@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=Electron app with a wrong id
+Exec=/opt/notes/notes --no-sandbox
+Icon=notes
+Categories=Utility;

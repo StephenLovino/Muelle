@@ -2317,6 +2317,7 @@ dependencies = [
 name = "muelle-config"
 version = "0.1.40"
 dependencies = [
+ "muelle-xdg",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2396,6 +2397,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "muelle-xdg"
+version = "0.1.40"
 
 [[package]]
 name = "ndk"

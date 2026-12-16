@@ -33,6 +33,8 @@ pub enum ConfigError {
 }
 
 /// Moves the settings folder from before the app was renamed to Muelle.
+/// Windows only: on Linux Muelle has never had a different folder name.
+#[cfg(windows)]
 pub fn migrate_legacy_folder() {
     let roaming = PathBuf::from(env::var_os("APPDATA").unwrap_or_default());
     let (old, new) = (roaming.join("WinDock"), roaming.join("Muelle"));
@@ -41,11 +43,17 @@ pub fn migrate_legacy_folder() {
     }
 }
 
+/// The configuration file: `%APPDATA%\Muelle\config.json` on Windows,
+/// `$XDG_CONFIG_HOME/muelle/config.json` on Linux (plan-linux.md §7.5).
 #[must_use]
 pub fn default_path() -> PathBuf {
-    PathBuf::from(env::var_os("APPDATA").unwrap_or_default())
-        .join("Muelle")
-        .join("config.json")
+    if cfg!(windows) {
+        PathBuf::from(env::var_os("APPDATA").unwrap_or_default())
+            .join("Muelle")
+            .join("config.json")
+    } else {
+        muelle_xdg::base_dirs::muelle_config().join("config.json")
+    }
 }
 
 /// Reads the configuration. Returns `Ok(None)` if the file does not exist yet.

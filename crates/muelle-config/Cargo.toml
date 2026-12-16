@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+muelle-xdg.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror.workspace = true

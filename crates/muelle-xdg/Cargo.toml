@@ -1,0 +1,13 @@
+[package]
+name = "muelle-xdg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Freedesktop desktop entries, icon themes, XDG directories and app identity, shared by every Muelle platform"
+publish = false
+
+[lints]
+workspace = true
+
+# Pure file parsing and spec logic: no dependencies, no platform gating, so
+# Windows CI tests it too (plan-linux.md §7.2).
