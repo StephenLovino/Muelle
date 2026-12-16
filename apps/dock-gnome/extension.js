@@ -118,6 +118,20 @@ const EDGE_GAP_DEFAULT = 8;
 const EDGE_GAP_MIN = 0;
 const EDGE_GAP_MAX = 32;
 
+// Auto-hide (app.rs + edge_watch.rs + DockAutoHideSpeed::omega): the slide
+// spring frequency per speed setting (default Fast), the 300 ms hide delay
+// after the pointer leaves, the 180 ms dwell at the edge before a hidden
+// dock reveals, the 2 px edge strip that counts as "at the edge", the poll
+// interval while hidden (edge_watch SAMPLE_MS), and SHADOW_ROOM which is
+// part of slide_distance (dock.height + edge_gap + room).
+const AUTO_HIDE_OMEGA = { smooth: 16.0, normal: 24.0, fast: 36.0 };
+const AUTO_HIDE_SPEED_DEFAULT = 'fast';
+const HIDE_DELAY_MS = 300;
+const REVEAL_DWELL_MS = 180;
+const REVEAL_STRIP = 2;
+const HIDE_POLL_MS = 80;
+const SHADOW_ROOM = 44.0;
+
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
 /** `f(d) = 1 − 3d² + 2d³`: 1 under the cursor, 0 from `d = 1` onward. */
@@ -215,6 +229,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // reactive: without it the actor receives no pointer events at all
         // (no clicks, no hover). track_hover: enter/leave/motion drive the
         // magnifier.
+        // No clip-to-content on St.Widget in this build (probe: the gjs
+        // constructor rejects it); the slide distance overshoots past the
+        // screen edge instead, and the children are hidden once fully out.
         super._init({ reactive: true, track_hover: true });
         this._apps = apps;
         this._monitorIndex = monitorIndex;
@@ -243,6 +260,20 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._glassHeight = this._iconSize + this._padding * 2;
         this._verticalGrowth = (this._maxScale - 1.0) * this._iconSize;
         this._dockHeight = this._glassHeight + this._verticalGrowth;
+
+        // Auto-hide state (app.rs): the slide spring runs 0 = shown to
+        // 1 = hidden; slide_distance = dock.height + edge_gap + SHADOW_ROOM
+        // (rendering.rs). The contents slide within the stationary actor
+        // (the strut never churns) and end up fully off-screen.
+        this._autoHide = cfg.autoHide === true;
+        this._slideSpring = new Spring(
+            this._autoHide ? 1.0 : 0.0,
+            AUTO_HIDE_OMEGA[cfg.autoHideSpeed]
+                ?? AUTO_HIDE_OMEGA[AUTO_HIDE_SPEED_DEFAULT]);
+        this._slideDistance = this._dockHeight + this._edgeGap + SHADOW_ROOM;
+        this._hideId = 0; // one-shot "away" timer (HIDE_DELAY_MS)
+        this._watchId = 0; // edge poll while hidden (HIDE_POLL_MS)
+        this._edgeSince = 0; // when the pointer entered the edge strip (ms)
 
         // Resting layout (layout.rs): icons at PADDING, gap GAP apart.
         this._restRects = apps.map((_, i) => ({
@@ -334,6 +365,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this.connect('button-press-event', this._onPress.bind(this));
         this.connect('destroy', () => {
             this._closeAppMenu();
+            this._cancelHide();
+            this._stopWatch();
             this._stopTicks();
             this._stopBounce();
             try {
@@ -343,13 +376,21 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             }
         });
 
+        if (this._autoHide)
+            this._startWatch();
         this._updateIndicators();
     }
 
     // --- pointer handling ---------------------------------------------------
 
     _onEnter() {
+        // Hidden dock: the strip is invisible, so the pointer is not "on"
+        // the dock (Windows: the surface is off-screen). Reveal comes from
+        // the edge watch only.
+        if (this._isHidden())
+            return Clutter.EVENT_PROPAGATE;
         this._hover = true;
+        this._cancelHide();
         if (!this._magnify)
             return Clutter.EVENT_PROPAGATE;
         this._spring.target = 1.0;
@@ -370,6 +411,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _onMotion(actor, event) {
+        if (this._isHidden())
+            return Clutter.EVENT_PROPAGATE;
         // GNOME 46: Clutter.Event.get_stage_x/y are gone, and the
         // introspected get_position() throws ("at least 1 argument
         // required" — its out-params are not marked in the binding).
@@ -393,6 +436,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._hover = false;
         this._hoverIndex = -1;
         this._cursor = null;
+        if (this._isHidden())
+            return Clutter.EVENT_PROPAGATE;
+        // Auto-hide: away again unless the pointer stays (HIDE_DELAY_MS).
+        this._scheduleHide();
         if (!this._magnify) {
             this._updateGeometry();
             return Clutter.EVENT_PROPAGATE;
@@ -403,6 +450,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _onPress(actor, event) {
+        if (this._isHidden())
+            return Clutter.EVENT_PROPAGATE;
         // Recompute from the pointer directly: never depend on a motion
         // event having been delivered first.
         const [stageX, stageY] = global.get_pointer();
@@ -524,6 +573,111 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._bounceIndex = -1;
     }
 
+    // --- auto-hide -------------------------------------------------------------
+
+    /** True while the dock is hidden or sliding out: hover, clicks and the
+     * label must do nothing (Windows: the surface is off-screen there). */
+    _isHidden() {
+        return this._slideSpring.target === 1.0;
+    }
+
+    /** Reveal (visibility.rs::reveal_dock): slide in and arm the hide delay
+     * immediately — away again unless the pointer goes on into the dock. */
+    _showDock() {
+        this._cancelHide();
+        this._stopWatch();
+        this._slideSpring.target = 0.0;
+        this._startTicks();
+        this._scheduleHide();
+    }
+
+    _hideDock() {
+        this._cancelHide();
+        // Target first: _closeAppMenu re-arms the hide delay, which the
+        // _isHidden() guard in _scheduleHide must skip.
+        this._slideSpring.target = 1.0;
+        this._closeAppMenu();
+        this._hover = false;
+        this._hoverIndex = -1;
+        this._cursor = null;
+        this._spring.target = 0.0;
+        this._label.hide();
+        this._startTicks();
+        this._startWatch();
+    }
+
+    /** HIDE_DELAY_MS after the last chance to cancel (hover / open menu). */
+    _scheduleHide() {
+        if (!this._autoHide || this._hideId || this._isHidden())
+            return;
+        this._hideId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HIDE_DELAY_MS, () => {
+            this._hideId = 0;
+            const menuOpen = this._appMenu && this._appMenu.actor.get_mapped();
+            if (this._hover || menuOpen)
+                return GLib.SOURCE_REMOVE;
+            this._hideDock();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelHide() {
+        if (this._hideId) {
+            GLib.source_remove(this._hideId);
+            this._hideId = 0;
+        }
+    }
+
+    /** Edge poll while hidden (edge_watch.rs): the pointer within
+     * REVEAL_STRIP px of the screen edge, along the dock's span, for
+     * REVEAL_DWELL_MS reveals the dock. */
+    _startWatch() {
+        if (this._watchId || !this._autoHide)
+            return;
+        this._edgeSince = 0;
+        this._watchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT_IDLE, HIDE_POLL_MS,
+            () => {
+                this._pollEdge();
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _stopWatch() {
+        if (this._watchId) {
+            GLib.source_remove(this._watchId);
+            this._watchId = 0;
+        }
+        this._edgeSince = 0;
+    }
+
+    _pollEdge() {
+        const monitor = Main.layoutManager.monitors[this._monitorIndex];
+        if (!monitor)
+            return;
+        const [px, py] = global.get_pointer();
+        let inZone = false;
+        if (this._position === 'left') {
+            inZone = px <= monitor.x + REVEAL_STRIP
+                && py >= this._stageY && py < this._stageY + this.get_height();
+        } else if (this._position === 'right') {
+            inZone = px >= monitor.x + monitor.width - REVEAL_STRIP
+                && py >= this._stageY && py < this._stageY + this.get_height();
+        } else {
+            inZone = py >= monitor.y + monitor.height - REVEAL_STRIP
+                && px >= this._stageX && px < this._stageX + this.get_width();
+        }
+        const now = GLib.get_monotonic_time() / 1000.0;
+        if (!inZone) {
+            this._edgeSince = 0;
+            return;
+        }
+        if (this._edgeSince === 0) {
+            this._edgeSince = now;
+            return;
+        }
+        if (now - this._edgeSince >= REVEAL_DWELL_MS / 1000.0)
+            this._showDock();
+    }
+
     // --- running indicators ---------------------------------------------------
 
     /** Running state per app: a dot under every app that has windows
@@ -601,6 +755,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         } catch (e) {
             // actor already gone
         }
+        // The menu was holding the dock open (hide_if_unused hold list);
+        // re-arm the away delay now that it is gone.
+        this._scheduleHide();
     }
 
     /** Persist the pin list minus `id`; the config poll rebuilds the dock. */
@@ -641,8 +798,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const dt = Math.min(Math.max((now - this._lastTick) / 1_000_000.0, 0.0), 0.1);
         this._lastTick = now;
         this._spring.step(dt);
+        this._slideSpring.step(dt);
         this._updateGeometry();
-        if (this._spring.isSettled() && !this._hover)
+        if (this._spring.isSettled() && this._slideSpring.isSettled()
+            && !this._hover)
             this._stopTicks();
     }
 
@@ -657,18 +816,39 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._current = m;
 
         const alongLen = Math.max(1, Math.round(m.right - m.left));
+        // Auto-hide slide (frame.rs::outward): contents move toward the
+        // screen edge, ending fully off-screen (the distance overshoots by
+        // SHADOW_ROOM). Once settled out, hide the children so the overshoot
+        // never paints on a neighbouring monitor.
+        const slide = this._slideSpring.value * this._slideDistance;
+        const fullyHidden = this._slideSpring.value >= 1.0;
+        let sx = 0.0;
+        let sy = 0.0;
+        if (this._position === 'left') {
+            sx = -slide;
+        } else if (this._position === 'right') {
+            sx = slide;
+        } else {
+            sy = slide;
+        }
+        // show()/hide(), not set_visible (not bound for St in gjs 1.80).
+        if (fullyHidden) {
+            this._glass.hide();
+        } else {
+            this._glass.show();
+        }
         if (this._vertical) {
             // Left: screen edge at x=0, interior at x=dockHeight.
             // Right: screen edge at x=dockHeight.
             const gx = this._position === 'left'
                 ? 0 : this._dockHeight - this._glassHeight;
-            this._glass.set_position(gx,
-                Math.round(this._restOffset + m.left));
+            this._glass.set_position(gx + sx,
+                Math.round(this._restOffset + m.left) + sy);
             this._glass.set_size(this._glassHeight, alongLen);
         } else {
             this._glass.set_position(
-                Math.round(this._restOffset + m.left),
-                Math.round(this._verticalGrowth));
+                Math.round(this._restOffset + m.left) + sx,
+                Math.round(this._verticalGrowth) + sy);
             this._glass.set_size(alongLen, this._glassHeight);
         }
 
@@ -680,36 +860,41 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 return;
             const scale = r.width / this._iconSize;
             icon.set_scale(scale, scale);
+            if (fullyHidden) {
+                icon.hide();
+            } else {
+                icon.show();
+            }
             const alongU = Math.round(this._restOffset + r.x);
             if (this._position === 'left') {
                 // Floor = screen-edge side wall at x = padding; bounce hops
                 // inward (+x). Magnified icons grow toward the interior.
-                icon.set_position(this._padding - bounce(i), alongU);
+                icon.set_position(this._padding - bounce(i) + sx, alongU + sy);
             } else if (this._position === 'right') {
                 icon.set_position(
                     Math.round(this._dockHeight - this._padding
-                               - this._iconSize) + bounce(i),
-                    alongU);
+                               - this._iconSize) + bounce(i) + sx,
+                    alongU + sy);
             } else {
                 const floorY = Math.round(this._dockHeight - this._padding
                                           - this._iconSize);
-                icon.set_position(alongU, floorY + bounce(i));
+                icon.set_position(alongU + sx, floorY + bounce(i) + sy);
             }
             const dot = this._dotActors[i];
             if (dot) {
-                if (this._showIndicators && this._running[i]) {
+                if (this._showIndicators && this._running[i] && !fullyHidden) {
                     const alongCenter = Math.round(this._restOffset + r.x
                                                    + r.width / 2.0
                                                    - DOT_SIZE / 2.0);
                     if (this._position === 'left')
-                        dot.set_position(DOT_MARGIN, alongCenter);
+                        dot.set_position(DOT_MARGIN + sx, alongCenter + sy);
                     else if (this._position === 'right')
                         dot.set_position(
-                            this._dockHeight - DOT_MARGIN - DOT_SIZE,
-                            alongCenter);
+                            this._dockHeight - DOT_MARGIN - DOT_SIZE + sx,
+                            alongCenter + sy);
                     else
-                        dot.set_position(alongCenter,
-                            this._dockHeight - DOT_SIZE - DOT_MARGIN);
+                        dot.set_position(alongCenter + sx,
+                            this._dockHeight - DOT_SIZE - DOT_MARGIN + sy);
                     dot.show();
                 } else {
                     dot.hide();
@@ -723,7 +908,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
      * app"), on the interior side. Stage coordinates on uiGroup: dock
      * origin + local layout. */
     _updateLabel(m) {
-        if (!this._showLabels || this._hoverIndex < 0 || !this._hover) {
+        if (!this._showLabels || this._hoverIndex < 0 || !this._hover
+            || this._slideSpring.value > 0.02) {
             this._label.hide();
             return;
         }
@@ -767,6 +953,24 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._spring.omega = cfg.stiffness;
         this._showIndicators = cfg.showIndicators !== false;
         this._showLabels = cfg.showLabels !== false;
+        // Auto-hide retune (config.rs hides_automatically is polled every
+        // frame; the 1 s config poll drives it here).
+        const autoHide = cfg.autoHide === true;
+        const omega = AUTO_HIDE_OMEGA[cfg.autoHideSpeed]
+            ?? AUTO_HIDE_OMEGA[AUTO_HIDE_SPEED_DEFAULT];
+        const wasHidden = this._isHidden();
+        this._autoHide = autoHide;
+        this._slideSpring.omega = omega;
+        if (!autoHide) {
+            this._cancelHide();
+            this._stopWatch();
+            if (wasHidden) {
+                this._slideSpring.target = 0.0;
+                this._startTicks();
+            }
+        } else if (!wasHidden) {
+            this._scheduleHide();
+        }
         const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0;
         const alongSize = Math.ceil(this._restWidth + growth);
@@ -844,9 +1048,10 @@ function collectApps(configuredPins) {
 //   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega,
 //    iconSize: px, density: compact|normal|spacious, magnifiedSize: px,
 //    showIndicators: bool, showLabels: bool, position: left|right|bottom,
-//    edgeGap: 0..32 px}
+//    edgeGap: 0..32 px, autoHide: bool, autoHideSpeed: smooth|normal|fast}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
-// position/edgeGap mirror DockPosition / dock_edge_gap (muelle-config).
+// position/edgeGap mirror DockPosition / dock_edge_gap (muelle-config);
+// autoHide/autoHideSpeed mirror auto_hide / dock_auto_hide_speed.
 
 function configDirPath() {
     return `${GLib.get_user_config_dir()}/muelle`;
@@ -880,6 +1085,10 @@ function loadConfig() {
         // DockPosition::default() = Bottom; dock_edge_gap default 8.
         position: 'bottom',
         edgeGap: EDGE_GAP_DEFAULT,
+        // config.rs: auto_hide defaults to false; DockAutoHideSpeed defaults
+        // to Fast (omega 36).
+        autoHide: false,
+        autoHideSpeed: AUTO_HIDE_SPEED_DEFAULT,
     };
     try {
         const file = Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`);
@@ -910,6 +1119,10 @@ function loadConfig() {
                 ? raw.position : defaults.position,
             edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
                               defaults.edgeGap),
+            autoHide: typeof raw.autoHide === 'boolean'
+                ? raw.autoHide : defaults.autoHide,
+            autoHideSpeed: ['smooth', 'normal', 'fast'].includes(raw.autoHideSpeed)
+                ? raw.autoHideSpeed : defaults.autoHideSpeed,
         };
     } catch (e) {
         logError(e, 'muelle: config unreadable; using defaults');

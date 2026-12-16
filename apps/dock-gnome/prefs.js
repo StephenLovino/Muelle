@@ -64,11 +64,16 @@ const DEFAULTS = {
     showIndicators: true, showLabels: true,
     // muelle-config DockPosition::default() = Bottom; dock_edge_gap 0..32, 8.
     position: 'bottom', edgeGap: 8,
+    // muelle-config auto_hide defaults to false; DockAutoHideSpeed::default()
+    // = Fast.
+    autoHide: false, autoHideSpeed: 'fast',
 };
 const DENSITIES = ['compact', 'normal', 'spacious'];
 const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
 const POSITIONS = ['bottom', 'left', 'right'];
 const POSITION_LABELS = ['Bottom', 'Left', 'Right'];
+const SPEEDS = ['smooth', 'normal', 'fast'];
+const SPEED_LABELS = ['Smooth', 'Normal', 'Fast'];
 const ICON_SIZE_MIN = 24;
 const ICON_SIZE_MAX = 96;
 const MAGNIFIED_SIZE_MAX = 160;
@@ -113,6 +118,10 @@ function loadConfig() {
             ? raw.position : DEFAULTS.position,
         edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
                           DEFAULTS.edgeGap),
+        autoHide: typeof raw.autoHide === 'boolean'
+            ? raw.autoHide : DEFAULTS.autoHide,
+        autoHideSpeed: SPEEDS.includes(raw.autoHideSpeed)
+            ? raw.autoHideSpeed : DEFAULTS.autoHideSpeed,
     };
 }
 
@@ -211,6 +220,40 @@ export default class MuellePreferences extends ExtensionPreferences {
         });
         placement.add(edgeGapRow);
         general.add(placement);
+
+        // Auto-hide mirrors muelle-config auto_hide + dock_auto_hide_speed
+        // (DockAutoHideSpeed::omega).
+        const autoHide = new Adw.PreferencesGroup({
+            title: 'Auto-hide',
+            description: 'Hide the dock until the pointer reaches the screen '
+                + 'edge; it slides away shortly after the pointer leaves.',
+        });
+        const autoHideRow = new Adw.SwitchRow({
+            title: 'Automatically hide the dock',
+        });
+        autoHideRow.set_active(cfg.autoHide);
+        autoHideRow.connect('notify::active', () => {
+            cfg.autoHide = autoHideRow.get_active();
+            save();
+        });
+        autoHide.add(autoHideRow);
+
+        const speedModel = new Gtk.StringList();
+        for (const label of SPEED_LABELS)
+            speedModel.append(label);
+        const speedRow = new Adw.ComboRow({
+            title: 'Slide speed',
+            subtitle: 'How fast the dock slides in and out.',
+            model: speedModel,
+        });
+        speedRow.selected = Math.max(SPEEDS.indexOf(cfg.autoHideSpeed), 0);
+        speedRow.connect('notify::selected', () => {
+            cfg.autoHideSpeed = SPEEDS[speedRow.get_selected()]
+                ?? DEFAULTS.autoHideSpeed;
+            save();
+        });
+        autoHide.add(speedRow);
+        general.add(autoHide);
 
         const sizing = new Adw.PreferencesGroup({
             title: 'Size and spacing',

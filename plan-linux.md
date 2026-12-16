@@ -1138,6 +1138,22 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   gain a Placement group (position combo + edge-gap spin). Live-verified in
   the nested shell for all three positions plus a live bottom→left change
   and an invalid-value fallback, zero JS errors.
+- Auto-hide ported (`auto_hide` default false + `dock_auto_hide_speed`
+  Smooth/Normal/Fast → slide-spring omega 16/24/36, default Fast): a slide
+  spring (0 = shown, 1 = hidden) with
+  `slide_distance = dockHeight + edgeGap + SHADOW_ROOM(44)` moves the
+  contents toward the screen edge (`frame.rs::outward`) inside the
+  stationary actor; once settled out the children are hidden so the
+  overshoot never paints on a neighbouring monitor. Reveal is the
+  `edge_watch` model: an 80 ms poll while hidden, pointer within 2 px of
+  the screen edge along the dock's span, 180 ms dwell → slide in; the
+  300 ms `HIDE_DELAY_MS` away-timer is armed on reveal and cancelled by
+  hover, held while a context menu is open, re-armed on menu close
+  (`hide_if_unused` holds). Hover, clicks and the label are inert while
+  hidden. Prefs gain an Auto-hide group (switch + slide-speed combo).
+  Live-verified staged in the nested shell: startup hidden with the edge
+  poll running, an auto-hide-only change applies in place (no rebuild),
+  a position change rebuilds, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1160,8 +1176,13 @@ Rust exclusive zone of 57px; indicators watch mutter `window-created`/
 (`ui/windowTracker.js` does not exist in GNOME 46's gresource — it landed in
 a later release); side docks centre in the monitor height rather than below
 a menu-bar strip (Rust `StageKey::top_inset` — GNOME's panel is chrome, not
-a strut source) and the edge gap rides inside the strut; dark glass only;
-`shell-version` pinned to `["46"]` (risk R4: per-release updates).
+a strut source) and the edge gap rides inside the strut; auto-hide slides
+the contents inside the stationary actor, so the strut is never released
+while hidden (Rust moves the whole surface), `clip-to-content` is not a
+bound property on St.Widget in gjs 1.80 (children are hidden instead),
+and the reveal poll ignores the Rust `mouse_down`/`peek_for_attention`
+suppressions (no drag or attention-peek state to consult yet); dark glass
+only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary
 
