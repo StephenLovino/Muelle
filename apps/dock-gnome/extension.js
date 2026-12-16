@@ -132,6 +132,15 @@ const REVEAL_STRIP = 2;
 const HIDE_POLL_MS = 80;
 const SHADOW_ROOM = 44.0;
 
+// Drag-to-reorder (app/drag.rs): a press becomes a drag once the pointer
+// moves past the system drag threshold (SM_CXDRAG, 4 px typical); pulling
+// the icon more than REMOVE_DISTANCE icon sides beyond the screen-edge side
+// of the dock marks it for unpinning on release. The reorder itself is the
+// roster.pin_before semantics: the dragged icon lands before the first
+// other icon whose centre is ahead of the pointer.
+const DRAG_THRESHOLD = 4;
+const REMOVE_DISTANCE = 0.8;
+
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
 /** `f(d) = 1 − 3d² + 2d³`: 1 under the cursor, 0 from `d = 1` onward. */
@@ -359,10 +368,19 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._bounceTimeline = null;
         this._bounceId = 0;
 
+        // Drag-to-reorder state (see _startDrag): a press is recorded on
+        // button-press, becomes a drag past DRAG_THRESHOLD, and the order
+        // reached is persisted on release (Windows save_settings).
+        this._press = null; // {id, x, y} in stage coords
+        this._dragIndex = -1;
+        this._dragRemoving = false;
+        this._notifyPins = null; // set by the extension; avoids a rebuild
+
         this.connect('enter-event', this._onEnter.bind(this));
         this.connect('motion-event', this._onMotion.bind(this));
         this.connect('leave-event', this._onLeave.bind(this));
         this.connect('button-press-event', this._onPress.bind(this));
+        this.connect('button-release-event', this._onRelease.bind(this));
         this.connect('destroy', () => {
             this._closeAppMenu();
             this._cancelHide();
@@ -421,6 +439,18 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const x = this._localAlong(stageX, stageY);
         this._cursor = x;
         this._hoverIndex = this._iconIndexAt(x - this._restOffset);
+        if (this._dragIndex >= 0) {
+            this._dragTo(stageX, stageY);
+        } else if (this._press &&
+                   (event.get_state() & Clutter.ModifierType.BUTTON1_MASK)) {
+            // Past the system drag threshold the press becomes a drag.
+            if (Math.abs(stageX - this._press.x) > DRAG_THRESHOLD
+                || Math.abs(stageY - this._press.y) > DRAG_THRESHOLD) {
+                const index = this._apps.findIndex(a => a.id === this._press.id);
+                this._press = null;
+                this._startDrag(index);
+            }
+        }
         if (!this._magnify) {
             // No ticks run with magnification off; relayout so the hover
             // label and dots still track the pointer.
@@ -433,6 +463,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     _onLeave() {
+        // A drag holds the dock open and keeps tracking (Clutter's implicit
+        // grab delivers motion outside the actor until release).
+        if (this._dragIndex >= 0)
+            return Clutter.EVENT_PROPAGATE;
         this._hover = false;
         this._hoverIndex = -1;
         this._cursor = null;
@@ -459,7 +493,6 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const button = event.get_button();
         const cursor = x - this._restOffset;
         const index = this._iconIndexAt(cursor);
-        log(`muelle:dbg press btn=${button} x=${Math.round(x)} index=${index}`);
         if (button === 3) {
             if (index >= 0)
                 this._showAppMenu(index);
@@ -467,7 +500,29 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         }
         if (button !== 1)
             return Clutter.EVENT_PROPAGATE;
+        // Windows launches on release (on_click), never on press: a press
+        // only records, so a drag past DRAG_THRESHOLD can take over.
         if (index >= 0)
+            this._press = {id: this._apps[index].id, x: stageX, y: stageY};
+        return Clutter.EVENT_STOP;
+    }
+
+    _onRelease(actor, event) {
+        if (event.get_button() !== 1)
+            return Clutter.EVENT_PROPAGATE;
+        const press = this._press;
+        this._press = null;
+        if (this._dragIndex >= 0) {
+            this._endDrag();
+            return Clutter.EVENT_STOP;
+        }
+        if (!press)
+            return Clutter.EVENT_PROPAGATE;
+        // A release over a different icon must not launch (drag.rs).
+        const [stageX, stageY] = global.get_pointer();
+        const index = this._iconIndexAt(
+            this._localAlong(stageX, stageY) - this._restOffset);
+        if (index >= 0 && this._apps[index].id === press.id)
             this._clickApp(index);
         return Clutter.EVENT_STOP;
     }
@@ -483,6 +538,84 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 return i;
         }
         return -1;
+    }
+
+    // --- drag to reorder -------------------------------------------------------
+
+    _startDrag(index) {
+        if (index < 0)
+            return;
+        // The bounce targets an index and cannot survive a reorder.
+        this._bounceIndex = -1;
+        this._dragIndex = index;
+        this._dragRemoving = false;
+    }
+
+    /** Pointer distance beyond the screen-edge side of the dock; positive
+     * outside (the removal cue measures away from the edge). */
+    _outsideDistance(stageX, stageY) {
+        if (this._position === 'left')
+            return this._stageX - stageX;
+        if (this._position === 'right')
+            return stageX - (this._stageX + this.get_width());
+        return stageY - (this._stageY + this.get_height());
+    }
+
+    _dragTo(stageX, stageY) {
+        this._dragRemoving = this._outsideDistance(stageX, stageY)
+            > REMOVE_DISTANCE * this._iconSize;
+        if (this._dragRemoving)
+            return;
+        // Live reorder (roster.pin_before semantics): the dragged icon lands
+        // before the first other icon whose rest centre is ahead of the
+        // pointer (centre > cursor) — equivalent to counting the others that
+        // are not ahead (centre <= cursor). The <= matches Rust's tie rule:
+        // an icon centred exactly on the pointer is not "ahead", so the
+        // dragged icon lands after it.
+        const cursor = this._localAlong(stageX, stageY) - this._restOffset;
+        const step = this._iconSize + this._gap;
+        const from = this._dragIndex;
+        let to = 0;
+        for (let i = 0; i < this._apps.length; i++) {
+            if (i === from)
+                continue;
+            if (this._padding + i * step + this._iconSize / 2.0 <= cursor)
+                to++;
+        }
+        if (to !== from)
+            this._moveEntry(from, to);
+    }
+
+    _moveEntry(from, to) {
+        const move = arr => {
+            const [item] = arr.splice(from, 1);
+            arr.splice(to, 0, item);
+        };
+        move(this._apps);
+        move(this._iconActors);
+        move(this._dotActors);
+        move(this._running);
+        this._hoverIndex = -1; // stale after the move; next motion re-reads
+        this._updateGeometry();
+    }
+
+    _endDrag() {
+        const app = this._apps[this._dragIndex];
+        const removing = this._dragRemoving;
+        this._dragIndex = -1;
+        this._dragRemoving = false;
+        if (removing && app) {
+            // Unpin like the context menu: the config poll rebuilds.
+            this._removePin(app.id);
+            return;
+        }
+        // Persist the order reached (Windows save_settings on release).
+        const ids = this._apps.map(a => a.id);
+        const cfg = loadConfig();
+        writeConfig({...cfg, pins: ids});
+        if (this._notifyPins)
+            this._notifyPins(ids);
+        this._updateGeometry();
     }
 
     /** Click semantics ported from the Windows dock (app.rs): an app whose
@@ -613,7 +746,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._hideId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HIDE_DELAY_MS, () => {
             this._hideId = 0;
             const menuOpen = this._appMenu && this._appMenu.actor.get_mapped();
-            if (this._hover || menuOpen)
+            if (this._hover || menuOpen || this._dragIndex >= 0)
                 return GLib.SOURCE_REMOVE;
             this._hideDock();
             return GLib.SOURCE_REMOVE;
@@ -1152,6 +1285,11 @@ export default class MuelleExtension extends Extension {
         this._metricsKey = [cfg.iconSize, cfg.density, cfg.magnifiedSize,
                             cfg.position].join('|');
         this._dock = new MuelleDock(apps, cfg, monitor.index);
+        this._dock._notifyPins = ids => {
+            // A drag persist reordered the pins: keep the stamp matching so
+            // the config poll applies in place instead of rebuilding.
+            this._pinKey = ids.join('\u0000');
+        };
         this._placeDock(monitor);
         Main.layoutManager.addChrome(this._dock, {
             trackFullscreen: true,

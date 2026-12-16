@@ -1154,6 +1154,24 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   Live-verified staged in the nested shell: startup hidden with the edge
   poll running, an auto-hide-only change applies in place (no rebuild),
   a position change rebuilds, zero JS errors.
+- Drag-to-reorder ported (`drag.rs`): click semantics moved from press to
+  release (`on_release` — launch only when released over the pressed icon;
+  a release over a different icon or a late button-up never launches);
+  a drag begins after `DRAG_THRESHOLD` (4 px ≈ `SM_CXDRAG`) of left-button
+  motion. Live reordering uses the same rule as `roster.pin_before`: the
+  dragged icon lands before the first other icon whose rest centre is ahead
+  of the pointer — implemented as a count of the others not ahead (centre
+  ≤ cursor, matching Rust's strict `>` tie rule), verified equivalent to
+  `pin_before` over 200k+ random and exhaustive scratch-harness cases.
+  Dragging beyond `REMOVE_DISTANCE` (0.8 × icon size) outside the
+  screen-edge side of the dock marks the icon for removal and release
+  unpins it (same path as the context menu). The reached order persists on
+  release (`save_settings` equivalent: `writeConfig` plus a `_notifyPins`
+  hook that keeps `_pinKey` in sync, so the 1 s config poll applies in
+  place — no rebuild flicker). A drag holds auto-hide open (the hide timer
+  is held while `_dragIndex ≥ 0`) and the bounce index drops when a drag
+  starts. Load-verified in the nested shell (pointer paths can't be
+  synthesised headlessly); reorder math verified by harness.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1181,7 +1199,16 @@ the contents inside the stationary actor, so the strut is never released
 while hidden (Rust moves the whole surface), `clip-to-content` is not a
 bound property on St.Widget in gjs 1.80 (children are hidden instead),
 and the reveal poll ignores the Rust `mouse_down`/`peek_for_attention`
-suppressions (no drag or attention-peek state to consult yet); dark glass
+suppressions (the hide timer is held while dragging instead; attention-peek
+has no GNOME analogue yet); drag-to-reorder: launch moved from press to
+release (Windows `on_click` — press only records), no `ReorderMotion` slot
+animation (instant live reorder), no Escape-cancel (`cancel_drag`; Clutter
+delivers the release to the pressing actor, so capture loss can't strand a
+drag), the removal cue measures from the actor's edge-side boundary rather
+than Rust's magnified rise, and reordering uses rest centres, not magnified
+rects; Rust's merge-to-group (`MERGE_SIDE`), explorer exclusion and
+unpinned-running reorder paths have no GNOME counterpart yet (no
+groups/separators, all entries pinned); dark glass
 only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary
