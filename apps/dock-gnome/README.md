@@ -12,10 +12,14 @@ session at all — it is paused (still applicable to KDE/Sway). Future work
 ## Settings
 
 The gear icon next to the extension in Extension Manager opens the settings
-window (pins add/remove/reorder, magnify toggle, magnifier range and spring
-stiffness sliders). Changes are written to `~/.config/muelle/gnome-dock.json`
+window, mirroring the Windows dock settings: icon size, icon spacing
+(Compact/Normal/Spacious), magnified size, the magnify toggle and the
+magnifier range / spring stiffness sliders, plus pins add/remove/reorder.
+Changes are written to `~/.config/muelle/gnome-dock.json`
 and applied **live** — the shell extension watches that file, so no restart
 is needed for prefs; only new extension *code* needs logout/login.
+Right-clicking a dock icon opens a small menu (Open / Remove from Dock);
+removing the last pin leaves an empty dock until you add one back.
 
 GNOME's Mutter implements neither layer-shell nor any docking protocol for
 third parties (plan-linux.md §4.3), so this is option B of that section: the
@@ -52,7 +56,8 @@ shell instead: `gnome-shell --nested` (it loads the same extensions; disable
   glass); magnified icons stay inside the reserved band.
 - **No running-app indicators** yet — Phase 2 parity is icons only.
 - **Dark glass only**, like the Rust Phase 2 palette.
-- **No window switching / right-click menus** yet.
+- **Right-click menu is minimal** (Open / Remove from Dock); window-list
+  submenus and running-app indicators land later.
 
 ## Known limits
 

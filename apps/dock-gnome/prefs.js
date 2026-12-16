@@ -1,8 +1,9 @@
 // Muelle settings window — the gear icon next to the extension in
-// Extension Manager. Everything here is written to
-// ~/.config/muelle/gnome-dock.json, which the shell extension watches and
-// applies live (no restart): pins rebuild the strip, motion sliders retune
-// the animation in place.
+// Extension Manager. The pages mirror the Windows dock settings
+// (muelle-config: icon size, density/spacing, magnified size, magnification).
+// Everything here is written to ~/.config/muelle/gnome-dock.json, which the
+// shell extension watches and applies live (no restart): pins and size/spacing
+// changes rebuild the strip, motion sliders retune the animation in place.
 //
 // The config shape and defaults mirror extension.js (loadConfig there), and
 // SEED_CANDIDATES/SEED_LIMIT mirror app_config seeding, so the pin list
@@ -57,7 +58,21 @@ const SEED_CANDIDATES = [
     'steam',
 ];
 const SEED_LIMIT = 10;
-const DEFAULTS = {magnify: true, range: 144, stiffness: 16};
+const DEFAULTS = {
+    magnify: true, range: 144, stiffness: 16,
+    iconSize: 48, magnifiedSize: 64, density: 'normal',
+};
+const DENSITIES = ['compact', 'normal', 'spacious'];
+const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
+const ICON_SIZE_MIN = 24;
+const ICON_SIZE_MAX = 96;
+const MAGNIFIED_SIZE_MAX = 160;
+
+function clampInt(value, lo, hi, fallback) {
+    const n = Math.round(
+        typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+    return Math.min(Math.max(n, lo), hi);
+}
 
 function loadConfig() {
     let raw = {};
@@ -71,11 +86,18 @@ function loadConfig() {
     } catch (e) {
         logError(e, 'muelle: could not read config; showing defaults');
     }
+    const iconSize = clampInt(raw.iconSize, ICON_SIZE_MIN, ICON_SIZE_MAX,
+                              DEFAULTS.iconSize);
     return {
         pins: Array.isArray(raw.pins) ? raw.pins.slice() : null,
         magnify: typeof raw.magnify === 'boolean' ? raw.magnify : DEFAULTS.magnify,
-        range: typeof raw.range === 'number' ? raw.range : DEFAULTS.range,
-        stiffness: typeof raw.stiffness === 'number' ? raw.stiffness : DEFAULTS.stiffness,
+        range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
+        stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
+                                                      : DEFAULTS.stiffness,
+        iconSize,
+        density: DENSITIES.includes(raw.density) ? raw.density : DEFAULTS.density,
+        magnifiedSize: clampInt(raw.magnifiedSize, iconSize, MAGNIFIED_SIZE_MAX,
+                                DEFAULTS.magnifiedSize),
     };
 }
 
@@ -95,8 +117,10 @@ function installedApps() {
     const byId = new Map();
     for (const info of Gio.AppInfo.get_all()) {
         const raw = info.get_id();
-        if (!raw || info.get_should_show() === false)
+        if (!raw)
             continue;
+        // GLib 2.80 dropped g_app_info_should_show (probe: not a function);
+        // hidden entries are filtered by the known-id seed list anyway.
         const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
         if (!byId.has(id))
             byId.set(id, {id, name: info.get_display_name() ?? id});
@@ -130,14 +154,66 @@ export default class MuellePreferences extends ExtensionPreferences {
         const byId = new Map(installedApps().map(a => [a.id, a]));
         const nameOf = id => byId.get(id)?.name ?? id;
 
-        // --- General page --------------------------------------------------
+        // --- Dock page (mirrors the Windows dock settings) --------------------
         const general = new Adw.PreferencesPage({
-            title: 'General',
+            title: 'Dock',
             icon_name: 'preferences-system-symbolic',
         });
 
+        const sizing = new Adw.PreferencesGroup({
+            title: 'Size and spacing',
+            description: 'Icon size, spacing and the size under the cursor.',
+        });
+        const iconSizeRow = new Adw.SpinRow({
+            title: 'Icon size',
+            subtitle: 'Icon side at rest, in pixels.',
+            adjustment: new Gtk.Adjustment({
+                lower: ICON_SIZE_MIN, upper: ICON_SIZE_MAX,
+                step_increment: 4, page_increment: 12, value: cfg.iconSize,
+            }),
+        });
+        iconSizeRow.set_digits(0);
+        iconSizeRow.connect('notify::value', () => {
+            cfg.iconSize = iconSizeRow.get_value();
+            save();
+        });
+        sizing.add(iconSizeRow);
+
+        // Gtk.StringList via append, not the {strings:} property: same
+        // GObject-only rule as the add-dialog below.
+        const densityModel = new Gtk.StringList();
+        for (const label of DENSITY_LABELS)
+            densityModel.append(label);
+        const densityRow = new Adw.ComboRow({
+            title: 'Icon spacing',
+            subtitle: 'Compact packs the icons, Spacious gives them room.',
+            model: densityModel,
+        });
+        densityRow.selected = Math.max(DENSITIES.indexOf(cfg.density), 0);
+        densityRow.connect('notify::selected', () => {
+            cfg.density = DENSITIES[densityRow.get_selected()] ?? DEFAULTS.density;
+            save();
+        });
+        sizing.add(densityRow);
+
+        const magnifiedSizeRow = new Adw.SpinRow({
+            title: 'Magnified size',
+            subtitle: 'Side of the icon under the cursor. Never below Icon size.',
+            adjustment: new Gtk.Adjustment({
+                lower: ICON_SIZE_MIN, upper: MAGNIFIED_SIZE_MAX,
+                step_increment: 4, page_increment: 12, value: cfg.magnifiedSize,
+            }),
+        });
+        magnifiedSizeRow.set_digits(0);
+        magnifiedSizeRow.connect('notify::value', () => {
+            cfg.magnifiedSize = magnifiedSizeRow.get_value();
+            save();
+        });
+        sizing.add(magnifiedSizeRow);
+        general.add(sizing);
+
         const behavior = new Adw.PreferencesGroup({
-            title: 'Behavior',
+            title: 'Magnification',
             description: 'How the dock reacts to the pointer.',
         });
         const magnifyRow = new Adw.SwitchRow({
@@ -150,7 +226,6 @@ export default class MuellePreferences extends ExtensionPreferences {
             save();
         });
         behavior.add(magnifyRow);
-        general.add(behavior);
 
         const motion = new Adw.PreferencesGroup({
             title: 'Motion',
@@ -196,7 +271,7 @@ export default class MuellePreferences extends ExtensionPreferences {
         const pinsGroup = new Adw.PreferencesGroup({
             title: 'Pinned apps',
             description: 'Dock order, left to right. Removing every pin '
-                + 'restores the default set.',
+                + 'leaves the dock empty; delete the config file to reseed.',
         });
         pinsPage.add(pinsGroup);
 
@@ -297,7 +372,11 @@ export default class MuellePreferences extends ExtensionPreferences {
             item.set_child(label);
         });
         factory.connect('bind', (_f, item) => {
-            item.get_child().set_label(item.get_item());
+            // Gtk.StringList items arrive as Gtk.StringObject wrappers, not
+            // plain strings (probe: set_label got a GObject and flooded).
+            const value = item.get_item();
+            item.get_child().set_label(typeof value === 'string'
+                ? value : value.get_string());
         });
         const listView = new Gtk.ListView({
             factory,
@@ -311,7 +390,10 @@ export default class MuellePreferences extends ExtensionPreferences {
         const all = installedApps();
         const refresh = () => {
             const q = entry.get_text().toLowerCase();
-            store.remove_all();
+            // Gtk.StringList has no remove_all() in GTK4 (probe: TypeError);
+            // splice(position, n_prepared, additions[]) removes n_prepared
+            // items when additions is empty.
+            store.splice(0, store.get_n_items(), []);
             rows.length = 0;
             for (const app of all) {
                 if (cfg.pins.includes(app.id))
@@ -326,7 +408,11 @@ export default class MuellePreferences extends ExtensionPreferences {
         entry.connect('changed', refresh);
 
         const addSelected = position => {
-            const app = rows[position ?? selection.get_selected()];
+            // After a search refresh the SingleSelection can hold the
+            // invalid position (rows[huge] is undefined), so fall back to
+            // the first visible row; an empty result stays a no-op.
+            const sel = position ?? selection.get_selected();
+            const app = rows[sel] ?? rows[0];
             if (!app)
                 return;
             cfg.pins.push(app.id);

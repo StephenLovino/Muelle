@@ -26,6 +26,7 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {PopupMenu} from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 // --- model constants: apps/dock-linux/src/{app_config,scene}.rs -----------
 
@@ -72,25 +73,27 @@ const SEED_CANDIDATES = [
 /** How many seeded pins the dock shows on a first run. */
 const SEED_LIMIT = 10;
 
-const ICON_SIZE = 48; // Metrics.icon default
-const GAP = 12; // Metrics.gap
-const PADDING = 9; // Metrics.padding
-const MAGNIFIED_SIZE = 64; // config default magnified_size
 const REST_DISTANCE = 0.001; // spring.rs
 const REST_VELOCITY = 0.01; // spring.rs
+
+// Config defaults; ranges mirror muelle-config (crates/muelle-config/dock.rs:
+// ICON_SIZE_RANGE 24..96, MAX_MAGNIFIED_SIZE 160, DockDensity::spacing).
+const ICON_SIZE_DEFAULT = 48;
+const ICON_SIZE_MIN = 24;
+const ICON_SIZE_MAX = 96;
+const MAGNIFIED_SIZE_DEFAULT = 64;
+const MAGNIFIED_SIZE_MAX = 160;
+const DENSITY_SPACING = {
+    compact: [8.0, 6.0],
+    normal: [12.0, 9.0],
+    spacious: [16.0, 12.0],
+};
 
 // Animation defaults, softer than scene.rs (4.4·icon range, omega 30): on a
 // ~10-icon strip those made the whole dock dance ("too much jumping").
 // Both are tunable live from prefs.js.
 const MAGNIFY_DEFAULT = true;
-const RANGE_DEFAULT = ICON_SIZE * 3.0; // falloff reaches ~3 icons
 const STIFFNESS_DEFAULT = 16.0; // spring omega, rad/s
-
-// Derived geometry, mirroring scene.rs::Scene::new.
-const MAX_SCALE = MAGNIFIED_SIZE / ICON_SIZE;
-const VERTICAL_GROWTH = (MAX_SCALE - 1.0) * ICON_SIZE; // headroom above glass
-const GLASS_HEIGHT = ICON_SIZE + PADDING * 2; // 66
-const DOCK_HEIGHT = GLASS_HEIGHT + VERTICAL_GROWTH; // 82
 
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
@@ -111,6 +114,13 @@ function falloffIntegral(u) {
  * config must not be able to break the geometry. */
 function clampRange(range) {
     return Math.min(Math.max(range, 48.0), 512.0);
+}
+
+/** Integer config guard with range and fallback. */
+function clampInt(value, lo, hi, fallback) {
+    const n = Math.round(
+        typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+    return Math.min(Math.max(n, lo), hi);
 }
 
 /** Critically damped spring; the exact solution, stable at any dt
@@ -145,8 +155,8 @@ class Spring {
  * local stretch at distance `d` is `1 + a·f(d/R)`; accumulated displacement
  * has a closed form, so icons are positioned independently. Both dock ends
  * expand equally, keeping the dock centered. */
-function magnify(restRects, restWidth, cursor, amount, range) {
-    const strength = restRects.length > 0 ? (MAX_SCALE - 1.0) * amount : 0.0;
+function magnify(restRects, restWidth, cursor, amount, range, maxScale) {
+    const strength = restRects.length > 0 ? (maxScale - 1.0) * amount : 0.0;
     const shiftOf = x => strength * range * falloffIntegral((x - cursor) / range);
     const shiftLeft = shiftOf(0.0);
     const shiftRight = shiftOf(restWidth);
@@ -188,31 +198,47 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._magnify = cfg.magnify;
         this._range = clampRange(cfg.range);
 
+        // Configurable metrics (muelle-config: icon size, density spacing,
+        // magnified size), and the glass strip derived from them (scene.rs).
+        this._iconSize = clampInt(cfg.iconSize, ICON_SIZE_MIN, ICON_SIZE_MAX,
+                                  ICON_SIZE_DEFAULT);
+        const spacing = DENSITY_SPACING[cfg.density] ?? DENSITY_SPACING.normal;
+        this._gap = spacing[0];
+        this._padding = spacing[1];
+        this._magnifiedSize = clampInt(cfg.magnifiedSize, this._iconSize,
+                                       MAGNIFIED_SIZE_MAX, MAGNIFIED_SIZE_DEFAULT);
+        this._maxScale = Math.max(1.0, this._magnifiedSize / this._iconSize);
+        this._glassHeight = this._iconSize + this._padding * 2;
+        this._verticalGrowth = (this._maxScale - 1.0) * this._iconSize;
+        this._dockHeight = this._glassHeight + this._verticalGrowth;
+
         // Resting layout (layout.rs): icons at PADDING, gap GAP apart.
         this._restRects = apps.map((_, i) => ({
-            x: PADDING + i * (ICON_SIZE + GAP),
-            y: PADDING,
-            width: ICON_SIZE,
-            height: ICON_SIZE,
+            x: this._padding + i * (this._iconSize + this._gap),
+            y: this._padding,
+            width: this._iconSize,
+            height: this._iconSize,
         }));
         this._restWidth = apps.length > 0
-            ? PADDING + apps.length * (ICON_SIZE + GAP) - GAP + PADDING
+            ? this._padding + apps.length * (this._iconSize + this._gap)
+                - this._gap + this._padding
             : 0.0;
 
         // The actor spans the resting strip plus the magnification headroom
         // on both sides and above, so the pointer keeps tracking while
         // magnified icons and glass pop outward (the Rust surface does the
         // same, scene.rs surface_width/height).
-        const growth = (MAX_SCALE - 1.0) * this._range;
+        const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0; // rest coords -> actor coords
-        this.set_size(Math.ceil(this._restWidth + growth), Math.ceil(DOCK_HEIGHT));
+        this.set_size(Math.ceil(this._restWidth + growth),
+                      Math.ceil(this._dockHeight));
 
         this._glass = new St.Bin({style_class: 'muelle-glass'});
         this.add_child(this._glass);
         this._iconActors = apps.map(app => {
             const icon = new St.Icon({
                 gicon: app.gicon,
-                icon_size: ICON_SIZE,
+                icon_size: this._iconSize,
             });
             // Scale around the bottom-left corner so magnified icons grow
             // upward from the strip floor, like draw.rs bottom alignment.
@@ -229,13 +255,17 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._timeline = null;
         this._timelineId = 0;
         this._lastTick = 0;
-        this._current = magnify(this._restRects, this._restWidth, -10_000.0, 0.0);
+        this._current = magnify(this._restRects, this._restWidth, -10_000.0,
+                                0.0, this._range, this._maxScale);
 
         this.connect('enter-event', this._onEnter.bind(this));
         this.connect('motion-event', this._onMotion.bind(this));
         this.connect('leave-event', this._onLeave.bind(this));
         this.connect('button-press-event', this._onPress.bind(this));
-        this.connect('destroy', () => this._stopTicks());
+        this.connect('destroy', () => {
+            this._closeAppMenu();
+            this._stopTicks();
+        });
 
         this._updateGeometry();
     }
@@ -286,11 +316,16 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // event having been delivered first.
         const [stageX, stageY] = global.get_pointer();
         const [, x] = this.transform_stage_point(stageX, stageY);
+        const button = event.get_button();
         const cursor = x - this._restOffset;
         const index = this._iconIndexAt(cursor);
-        log(`muelle:dbg press btn=${event.get_button()} ` +
-            `x=${Math.round(x)} index=${index}`);
-        if (event.get_button() !== 1)
+        log(`muelle:dbg press btn=${button} x=${Math.round(x)} index=${index}`);
+        if (button === 3) {
+            if (index >= 0)
+                this._showAppMenu(index);
+            return Clutter.EVENT_STOP;
+        }
+        if (button !== 1)
             return Clutter.EVENT_PROPAGATE;
         if (index >= 0)
             this._launch(index);
@@ -304,7 +339,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const rects = this._current.rects;
         for (let i = 0; i < rects.length; i++) {
             const r = rects[i];
-            if (x >= r.x - GAP / 2.0 && x < r.x + r.width + GAP / 2.0)
+            if (x >= r.x - this._gap / 2.0 && x < r.x + r.width + this._gap / 2.0)
                 return i;
         }
         return -1;
@@ -337,6 +372,72 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         } catch (e) {
             logError(e, `muelle: launch failed for ${app.id}`);
         }
+    }
+
+    // --- right-click menu ---------------------------------------------------
+
+    /** Icon context menu (Open / Remove from Dock), anchored over the icon.
+     * The user's journal showed right-clicks landing with nothing to show;
+     * the legacy PopupMenu is present in this GNOME 46 build (probe). */
+    _showAppMenu(index) {
+        const app = this._apps[index];
+        if (!app)
+            return;
+        this._closeAppMenu();
+        const rect = this._current.rects[index] ?? this._restRects[index];
+        const center = this._restOffset + rect.x + rect.width / 2.0;
+        const width = this.get_width();
+        const alignment = width > 0
+            ? Math.min(Math.max(center / width, 0.0), 1.0)
+            : 0.5;
+        const menu = new PopupMenu.PopupMenu(this, alignment, St.Side.TOP);
+        Main.uiGroup.add_actor(menu.actor);
+        const header = new PopupMenu.PopupMenuItem(app.name,
+                                                   {reactive: false, hover: false});
+        menu.addMenuItem(header);
+        const open = new PopupMenu.PopupMenuItem('Open');
+        open.connect('activate', () => {
+            this._launch(index);
+            this._closeAppMenu();
+        });
+        menu.addMenuItem(open);
+        const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
+        remove.connect('activate', () => {
+            this._removePin(app.id);
+            this._closeAppMenu();
+        });
+        menu.addMenuItem(remove);
+        this._appMenu = menu;
+        menu.open();
+    }
+
+    _closeAppMenu() {
+        if (!this._appMenu)
+            return;
+        const menu = this._appMenu;
+        this._appMenu = null;
+        try {
+            menu.close();
+        } catch (e) {
+            // already closed; nothing to do
+        }
+        try {
+            const parent = menu.actor.get_parent();
+            if (parent)
+                parent.remove_actor(menu.actor);
+        } catch (e) {
+            // actor already gone
+        }
+    }
+
+    /** Persist the pin list minus `id`; the config poll rebuilds the dock. */
+    _removePin(id) {
+        const cfg = loadConfig();
+        const effective = Array.isArray(cfg.pins) && cfg.pins.length > 0
+            ? cfg.pins
+            : this._apps.map(a => a.id);
+        writeConfig({...cfg, pins: effective.filter(p => p !== id)});
+        log(`muelle: removed pin ${id}; ${Math.max(effective.length - 1, 0)} left`);
     }
 
     // --- animation ------------------------------------------------------------
@@ -376,22 +477,22 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     _updateGeometry() {
         const cursor = this._cursor === null ? -10_000.0 : this._cursor - this._restOffset;
         const m = magnify(this._restRects, this._restWidth, cursor,
-                          this._spring.value, this._range);
+                          this._spring.value, this._range, this._maxScale);
         this._current = m;
 
         this._glass.set_position(
             Math.round(this._restOffset + m.left),
-            Math.round(VERTICAL_GROWTH));
+            Math.round(this._verticalGrowth));
         this._glass.set_size(
             Math.max(1, Math.round(m.right - m.left)),
-            GLASS_HEIGHT);
+            this._glassHeight);
 
-        const floorY = Math.round(DOCK_HEIGHT - PADDING - ICON_SIZE);
+        const floorY = Math.round(this._dockHeight - this._padding - this._iconSize);
         m.rects.forEach((r, i) => {
             const icon = this._iconActors[i];
             if (!icon)
                 return;
-            const scale = r.width / ICON_SIZE;
+            const scale = r.width / this._iconSize;
             icon.set_scale(scale, scale);
             icon.set_position(Math.round(this._restOffset + r.x), floorY);
         });
@@ -403,9 +504,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._magnify = cfg.magnify;
         this._range = clampRange(cfg.range);
         this._spring.omega = cfg.stiffness;
-        const growth = (MAX_SCALE - 1.0) * this._range;
+        const growth = (this._maxScale - 1.0) * this._range;
         this._restOffset = growth / 2.0;
-        this.set_size(Math.ceil(this._restWidth + growth), Math.ceil(DOCK_HEIGHT));
+        this.set_size(Math.ceil(this._restWidth + growth),
+                      Math.ceil(this._dockHeight));
         this._updateGeometry();
     }
 });
@@ -427,14 +529,23 @@ function collectApps(configuredPins) {
             byId.set(id, info);
     }
     let ids = [];
-    if (Array.isArray(configuredPins) && configuredPins.length > 0) {
+    if (Array.isArray(configuredPins)) {
         for (const pin of configuredPins) {
+            if (typeof pin !== 'string')
+                continue;
             const id = pin.endsWith('.desktop') ? pin.slice(0, -8) : pin;
             if (byId.has(id) && !ids.includes(id))
                 ids.push(id);
         }
-        if (ids.length === 0)
+        if (ids.length === 0) {
+            if (configuredPins.length === 0) {
+                // The user removed every pin on purpose: an empty dock is the
+                // honest answer, not a surprise reseed.
+                log('muelle: all pins removed; dock stays empty');
+                return [];
+            }
             log('muelle: no configured pin is installed; falling back to seed');
+        }
     }
     if (ids.length === 0) {
         for (const candidate of SEED_CANDIDATES) {
@@ -465,19 +576,35 @@ function collectApps(configuredPins) {
 // --- config: ~/.config/muelle/gnome-dock.json -------------------------------
 
 // Shape written by prefs.js (kept in sync by hand; both ship from here):
-//   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega}
-// pins null/empty -> seed from SEED_CANDIDATES (first-run behavior).
+//   {pins: [ids] | null, magnify: bool, range: px, stiffness: omega,
+//    iconSize: px, density: compact|normal|spacious, magnifiedSize: px}
+// pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
 
 function configDirPath() {
     return `${GLib.get_user_config_dir()}/muelle`;
+}
+
+/** Atomic-ish full write; the 1 s config poll in the extension notices. */
+function writeConfig(cfg) {
+    try {
+        GLib.mkdir_with_parents(configDirPath(), 0o755);
+        const bytes = new TextEncoder().encode(`${JSON.stringify(cfg, null, 2)}\n`);
+        Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`).replace_contents(
+            bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    } catch (e) {
+        logError(e, 'muelle: could not write config');
+    }
 }
 
 function loadConfig() {
     const defaults = {
         pins: null,
         magnify: MAGNIFY_DEFAULT,
-        range: RANGE_DEFAULT,
+        range: ICON_SIZE_DEFAULT * 3.0,
         stiffness: STIFFNESS_DEFAULT,
+        iconSize: ICON_SIZE_DEFAULT,
+        density: 'normal',
+        magnifiedSize: MAGNIFIED_SIZE_DEFAULT,
     };
     try {
         const file = Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`);
@@ -487,11 +614,19 @@ function loadConfig() {
         if (!ok)
             return defaults;
         const raw = JSON.parse(new TextDecoder().decode(bytes));
+        const iconSize = clampInt(raw.iconSize, ICON_SIZE_MIN, ICON_SIZE_MAX,
+                                  ICON_SIZE_DEFAULT);
         return {
             pins: Array.isArray(raw.pins) ? raw.pins : null,
             magnify: typeof raw.magnify === 'boolean' ? raw.magnify : defaults.magnify,
-            range: typeof raw.range === 'number' ? raw.range : defaults.range,
-            stiffness: typeof raw.stiffness === 'number' ? raw.stiffness : defaults.stiffness,
+            range: typeof raw.range === 'number' ? raw.range : iconSize * 3.0,
+            stiffness: typeof raw.stiffness === 'number' ? raw.stiffness
+                                                          : defaults.stiffness,
+            iconSize,
+            density: Array.isArray(DENSITY_SPACING[raw.density])
+                ? raw.density : defaults.density,
+            magnifiedSize: clampInt(raw.magnifiedSize, iconSize,
+                                    MAGNIFIED_SIZE_MAX, MAGNIFIED_SIZE_DEFAULT),
         };
     } catch (e) {
         logError(e, 'muelle: config unreadable; using defaults');
@@ -517,6 +652,7 @@ export default class MuelleExtension extends Extension {
     _addDock(apps, cfg) {
         const monitor = Main.layoutManager.primaryMonitor;
         this._pinKey = apps.map(a => a.id).join('\u0000');
+        this._metricsKey = [cfg.iconSize, cfg.density, cfg.magnifiedSize].join('|');
         this._dock = new MuelleDock(apps, cfg, monitor.index);
         this._placeDock(monitor);
         Main.layoutManager.addChrome(this._dock, {
@@ -557,8 +693,9 @@ export default class MuelleExtension extends Extension {
             return;
         }
         const key = apps.map(a => a.id).join('\u0000');
-        if (key !== this._pinKey) {
-            // Pin set changed: rebuild the strip.
+        const metrics = [cfg.iconSize, cfg.density, cfg.magnifiedSize].join('|');
+        if (key !== this._pinKey || metrics !== this._metricsKey) {
+            // Pin set or metrics changed: rebuild the strip.
             Main.layoutManager.removeChrome(this._dock);
             this._dock.destroy();
             this._addDock(apps, cfg);
