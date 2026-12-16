@@ -24,3 +24,10 @@
     font-size: 12px;
     font-weight: 600;
 }
+
+/* User separator line: scene.rs dark-theme separator color
+   rgba(255, 255, 255, 64). Geometry (1px wide, 7px side margins, 80%
+   icon-band height) is set in extension.js; the class only colours it. */
+.muelle-separator {
+    background-color: rgba(255, 255, 255, 0.251);
+}

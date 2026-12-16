@@ -141,6 +141,34 @@ const SHADOW_ROOM = 44.0;
 const DRAG_THRESHOLD = 4;
 const REMOVE_DISTANCE = 0.8;
 
+// User separators (roster.rs SEPARATOR_PREFIX, issue #152 — macOS-style
+// spacer tiles): ids stand in the pinned list like an app, so they are
+// reordered, dragged and removed like one, but they are no app. Layout
+// (muelle-core/layout.rs): a 1px line with 7px margins, centred in the
+// icon band at 80% of its height; magnify.rs "dividers only move" (scale
+// 1.0) and icon_at ignores them (the hover room around the line counts).
+const SEPARATOR_PREFIX = 'muelle:separator:';
+const SEPARATOR_WIDTH = 1.0;
+const SEPARATOR_MARGIN = 7.0;
+
+function isSeparatorId(id) {
+    return typeof id === 'string' && id.startsWith(SEPARATOR_PREFIX);
+}
+
+/** roster.tidy_separators: two separators in a row show as one — the second
+ * goes. Called on drag release and unpin, like the Rust side. */
+function tidySeparators(ids) {
+    const out = [];
+    let previous = false;
+    for (const id of ids) {
+        const separator = isSeparatorId(id);
+        if (!(separator && previous))
+            out.push(id);
+        previous = separator;
+    }
+    return out;
+}
+
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
 
 /** `f(d) = 1 − 3d² + 2d³`: 1 under the cursor, 0 from `d = 1` onward. */
@@ -210,7 +238,10 @@ function magnify(restRects, restWidth, cursor, amount, range, maxScale) {
     const rects = restRects.map(rest => {
         const restCenter = rest.x + rest.width / 2.0;
         const center = restCenter + shiftOf(restCenter) + centering;
-        const scale = 1.0 + strength * falloff((restCenter - cursor) / range);
+        // magnify.rs: "Icons grow from their base; dividers only move."
+        const scale = rest.sep
+            ? 1.0
+            : 1.0 + strength * falloff((restCenter - cursor) / range);
         const width = rest.width * scale;
         const height = rest.height * scale;
         return {
@@ -284,16 +315,32 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._watchId = 0; // edge poll while hidden (HIDE_POLL_MS)
         this._edgeSince = 0; // when the pointer entered the edge strip (ms)
 
-        // Resting layout (layout.rs): icons at PADDING, gap GAP apart.
-        this._restRects = apps.map((_, i) => ({
-            x: this._padding + i * (this._iconSize + this._gap),
-            y: this._padding,
-            width: this._iconSize,
-            height: this._iconSize,
-        }));
+        // Resting layout (layout.rs): icon slots advance by icon + gap;
+        // separator slots (issue #152) advance by width + 2·margin + gap and
+        // carry a thin line centred in the icon band.
+        const sepAdvance = SEPARATOR_WIDTH + 2 * SEPARATOR_MARGIN;
+        let layoutX = this._padding;
+        this._restRects = apps.map(app => {
+            const rect = app.separator
+                ? {
+                    x: layoutX + SEPARATOR_MARGIN,
+                    y: this._padding + this._iconSize * 0.1,
+                    width: SEPARATOR_WIDTH,
+                    height: this._iconSize * 0.8,
+                    sep: true,
+                }
+                : {
+                    x: layoutX,
+                    y: this._padding,
+                    width: this._iconSize,
+                    height: this._iconSize,
+                };
+            layoutX += (app.separator ? sepAdvance : this._iconSize)
+                + this._gap;
+            return rect;
+        });
         this._restWidth = apps.length > 0
-            ? this._padding + apps.length * (this._iconSize + this._gap)
-                - this._gap + this._padding
+            ? layoutX - this._gap + this._padding
             : 0.0;
 
         // The actor spans the resting strip plus the magnification headroom
@@ -310,6 +357,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._glass = new St.Bin({style_class: 'muelle-glass'});
         this.add_child(this._glass);
         this._iconActors = apps.map(app => {
+            if (app.separator) {
+                // User separator: a thin line in the icon band, drawn like
+                // the dock's dividers (scene.rs theme.separator, dark:
+                // rgba(255, 255, 255, 64) — stylesheet.css). Placed and
+                // shown by _updateGeometry.
+                const line = new St.Widget({style_class: 'muelle-separator'});
+                this.add_child(line);
+                return line;
+            }
             const icon = new St.Icon({
                 gicon: app.gicon,
                 icon_size: this._iconSize,
@@ -343,7 +399,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._showIndicators = cfg.showIndicators !== false;
         this._showLabels = cfg.showLabels !== false;
         this._running = apps.map(() => false);
-        this._dotActors = apps.map(() => {
+        this._dotActors = apps.map(app => {
+            if (app.separator)
+                return null; // separators are never running
             const dot = new St.Widget({style_class: 'muelle-dot'});
             dot.set_size(DOT_SIZE, DOT_SIZE);
             dot.hide();
@@ -528,13 +586,25 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     /** Index of the icon under rest-local `x`, including half of each gap
-     * (port of magnify.rs::icon_at). Hit-tests the magnified rects on
-     * purpose: the user clicks where the icon is drawn, not where it rests. */
+     * (port of magnify.rs::icon_at, which ignores separators; rendering.rs
+     * separator_at then counts the room around a separator line — `gap`
+     * wide, since the line itself is too thin to aim at). Hit-tests the
+     * magnified rects on purpose: the user clicks where the icon is drawn,
+     * not where it rests. */
     _iconIndexAt(x) {
         const rects = this._current.rects;
         for (let i = 0; i < rects.length; i++) {
+            if (this._apps[i].separator)
+                continue;
             const r = rects[i];
             if (x >= r.x - this._gap / 2.0 && x < r.x + r.width + this._gap / 2.0)
+                return i;
+        }
+        for (let i = 0; i < rects.length; i++) {
+            if (!this._apps[i].separator)
+                continue;
+            const r = rects[i];
+            if (Math.abs(r.x + r.width / 2.0 - x) <= this._gap)
                 return i;
         }
         return -1;
@@ -567,19 +637,20 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         if (this._dragRemoving)
             return;
         // Live reorder (roster.pin_before semantics): the dragged icon lands
-        // before the first other icon whose rest centre is ahead of the
+        // before the first other entry whose rest centre is ahead of the
         // pointer (centre > cursor) — equivalent to counting the others that
         // are not ahead (centre <= cursor). The <= matches Rust's tie rule:
-        // an icon centred exactly on the pointer is not "ahead", so the
-        // dragged icon lands after it.
+        // an entry centred exactly on the pointer is not "ahead", so the
+        // dragged icon lands after it. Separators are candidates too (the
+        // Rust role scan counts App, Group and Separator alike).
         const cursor = this._localAlong(stageX, stageY) - this._restOffset;
-        const step = this._iconSize + this._gap;
         const from = this._dragIndex;
         let to = 0;
         for (let i = 0; i < this._apps.length; i++) {
             if (i === from)
                 continue;
-            if (this._padding + i * step + this._iconSize / 2.0 <= cursor)
+            const r = this._restRects[i];
+            if (r.x + r.width / 2.0 <= cursor)
                 to++;
         }
         if (to !== from)
@@ -609,11 +680,17 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             this._removePin(app.id);
             return;
         }
-        // Persist the order reached (Windows save_settings on release).
-        const ids = this._apps.map(a => a.id);
+        // Persist the order reached (Windows save_settings on release). The
+        // drag may have left two separators side by side: tidy like the Rust
+        // on_release does. When tidying drops one, the dock list no longer
+        // matches the config, so skip the in-place stamp and let the poll
+        // rebuild instead.
+        const ids = tidySeparators(this._apps.map(a => a.id));
         const cfg = loadConfig();
         writeConfig({...cfg, pins: ids});
-        if (this._notifyPins)
+        const current = this._apps.map(a => a.id);
+        if (this._notifyPins && ids.length === current.length
+            && ids.every((id, i) => id === current[i]))
             this._notifyPins(ids);
         this._updateGeometry();
     }
@@ -627,6 +704,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const app = this._apps[index];
         if (!app)
             return;
+        if (app.separator)
+            return; // input.rs on_click: Role::Separator does nothing
         let windows = [];
         try {
             windows = app.shellApp ? app.shellApp.get_windows() : [];
@@ -852,21 +931,42 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
         const menu = new PopupMenu.PopupMenu(this, alignment, side);
         Main.uiGroup.add_actor(menu.actor);
-        const header = new PopupMenu.PopupMenuItem(app.name,
-                                                   {reactive: false, hover: false});
-        menu.addMenuItem(header);
-        const open = new PopupMenu.PopupMenuItem('Open');
-        open.connect('activate', () => {
-            this._clickApp(index);
-            this._closeAppMenu();
-        });
-        menu.addMenuItem(open);
-        const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
-        remove.connect('activate', () => {
-            this._removePin(app.id);
-            this._closeAppMenu();
-        });
-        menu.addMenuItem(remove);
+        if (app.separator) {
+            // menus.rs Role::Separator: Remove from Dock only.
+            const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
+            remove.connect('activate', () => {
+                this._removePin(app.id);
+                this._closeAppMenu();
+            });
+            menu.addMenuItem(remove);
+        } else {
+            const header = new PopupMenu.PopupMenuItem(app.name,
+                                                       {reactive: false, hover: false});
+            menu.addMenuItem(header);
+            const open = new PopupMenu.PopupMenuItem('Open');
+            open.connect('activate', () => {
+                this._clickApp(index);
+                this._closeAppMenu();
+            });
+            menu.addMenuItem(open);
+            if (this._canAddSeparatorAfter(index)) {
+                // menus.rs Role::App: after the pin toggle, before the
+                // window/quit rows — GNOME has neither yet.
+                const separator = new PopupMenu.PopupMenuItem(
+                    'Add Separator After');
+                separator.connect('activate', () => {
+                    this._addSeparatorAfter(index);
+                    this._closeAppMenu();
+                });
+                menu.addMenuItem(separator);
+            }
+            const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
+            remove.connect('activate', () => {
+                this._removePin(app.id);
+                this._closeAppMenu();
+            });
+            menu.addMenuItem(remove);
+        }
         this._appMenu = menu;
         menu.open();
     }
@@ -893,14 +993,45 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._scheduleHide();
     }
 
-    /** Persist the pin list minus `id`; the config poll rebuilds the dock. */
+    /** Persist the pin list minus `id`; the config poll rebuilds the dock.
+     * roster.unpin also tidies separators (a removal can leave two in a row). */
     _removePin(id) {
         const cfg = loadConfig();
         const effective = Array.isArray(cfg.pins) && cfg.pins.length > 0
             ? cfg.pins
             : this._apps.map(a => a.id);
-        writeConfig({...cfg, pins: effective.filter(p => p !== id)});
-        log(`muelle: removed pin ${id}; ${Math.max(effective.length - 1, 0)} left`);
+        const pins = tidySeparators(effective.filter(p => p !== id));
+        writeConfig({...cfg, pins});
+        log(`muelle: removed pin ${id}; ${pins.length} left`);
+    }
+
+    // --- separators -----------------------------------------------------------
+
+    /** Whether roster.add_separator_after(this entry) would add one: the
+     * entry is pinned and not a separator, and no separator already follows
+     * it. (Groups count as their group here — no groups yet, so the entry
+     * itself is the top-level item.) */
+    _canAddSeparatorAfter(index) {
+        const entry = this._apps[index];
+        if (!entry || entry.separator)
+            return false;
+        const next = this._apps[index + 1];
+        return !(next && next.separator);
+    }
+
+    /** Adds a separator right after `index` (menus.rs CMD_ADD_SEPARATOR:
+     * save, and the refresh comes from the config poll rebuilding). The id
+     * is the first number not already pinned, like roster.add_separator_after. */
+    _addSeparatorAfter(index) {
+        if (!this._canAddSeparatorAfter(index))
+            return;
+        const ids = this._apps.map(a => a.id);
+        let number = 1;
+        while (ids.includes(`${SEPARATOR_PREFIX}${number}`))
+            number++;
+        ids.splice(index + 1, 0, `${SEPARATOR_PREFIX}${number}`);
+        writeConfig({...loadConfig(), pins: ids});
+        log(`muelle: added separator ${SEPARATOR_PREFIX}${number} after ${ids[index]}`);
     }
 
     // --- animation ------------------------------------------------------------
@@ -991,6 +1122,36 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             const icon = this._iconActors[i];
             if (!icon)
                 return;
+            if (this._apps[i].separator) {
+                // The separator line: moves with the band, never scales
+                // (magnify.rs), centred in the icon band at 80% of its
+                // height (layout.rs), on the same per-edge floor as icons.
+                if (fullyHidden) {
+                    icon.hide();
+                } else {
+                    icon.show();
+                }
+                const along = Math.round(this._restOffset + r.x);
+                const inset = Math.round(this._iconSize * 0.1);
+                const len = Math.round(this._iconSize * 0.8);
+                const thick = Math.max(1, Math.round(r.width));
+                if (this._vertical) {
+                    // The line runs across the strip: Left's floor is the
+                    // screen-edge wall at x = padding; Right mirrors it.
+                    const across = this._position === 'left'
+                        ? this._padding + inset
+                        : this._dockHeight - this._padding
+                            - Math.round(this._iconSize * 0.9);
+                    icon.set_size(len, thick);
+                    icon.set_position(across + sx, along + sy);
+                } else {
+                    const floorY = Math.round(this._dockHeight - this._padding
+                                              - this._iconSize);
+                    icon.set_size(thick, len);
+                    icon.set_position(along + sx, floorY + inset + sy);
+                }
+                return;
+            }
             const scale = r.width / this._iconSize;
             icon.set_scale(scale, scale);
             if (fullyHidden) {
@@ -1048,7 +1209,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         }
         const app = this._apps[this._hoverIndex];
         const r = m.rects[this._hoverIndex];
-        if (!app || !r) {
+        // Separators have no name to show (pointed_at may still land on one).
+        if (!app || app.separator || !r) {
             this._label.hide();
             return;
         }
@@ -1130,38 +1292,7 @@ function collectApps(configuredPins) {
         if (!byId.has(id))
             byId.set(id, info);
     }
-    let ids = [];
-    if (Array.isArray(configuredPins)) {
-        for (const pin of configuredPins) {
-            if (typeof pin !== 'string')
-                continue;
-            const id = pin.endsWith('.desktop') ? pin.slice(0, -8) : pin;
-            if (byId.has(id) && !ids.includes(id))
-                ids.push(id);
-        }
-        if (ids.length === 0) {
-            if (configuredPins.length === 0) {
-                // The user removed every pin on purpose: an empty dock is the
-                // honest answer, not a surprise reseed.
-                log('muelle: all pins removed; dock stays empty');
-                return [];
-            }
-            log('muelle: no configured pin is installed; falling back to seed');
-        }
-    }
-    if (ids.length === 0) {
-        for (const candidate of SEED_CANDIDATES) {
-            if (byId.has(candidate) && !ids.includes(candidate))
-                ids.push(candidate);
-            if (ids.length >= SEED_LIMIT)
-                break;
-        }
-        if (ids.length > 0)
-            log(`muelle: seeded ${ids.length} pins from installed apps`);
-    } else {
-        log(`muelle: using ${ids.length} configured pins`);
-    }
-    return ids.map(id => {
+    const makeApp = id => {
         const appInfo = byId.get(id);
         return {
             id,
@@ -1172,7 +1303,67 @@ function collectApps(configuredPins) {
             appInfo,
             shellApp: Shell.AppSystem.get_default().lookup_app(`${id}.desktop`),
         };
-    });
+    };
+    // Walk the pin list in order: separators stand in the pinned list
+    // exactly where the user put them (roster.rs), interleaved with apps.
+    const entries = [];
+    const seen = new Set();
+    if (Array.isArray(configuredPins)) {
+        for (const pin of configuredPins) {
+            if (typeof pin !== 'string')
+                continue;
+            if (isSeparatorId(pin)) {
+                if (seen.has(pin))
+                    continue;
+                seen.add(pin);
+                entries.push({
+                    id: pin,
+                    name: null, gicon: null,
+                    appInfo: null, shellApp: null,
+                    separator: true,
+                });
+                continue;
+            }
+            const id = pin.endsWith('.desktop') ? pin.slice(0, -8) : pin;
+            if (byId.has(id) && !seen.has(id)) {
+                seen.add(id);
+                entries.push(makeApp(id));
+            }
+        }
+    }
+    let appCount = 0;
+    for (const e of entries)
+        if (!e.separator)
+            appCount++;
+    if (appCount === 0) {
+        if (Array.isArray(configuredPins) && configuredPins.length === 0) {
+            // The user removed every pin on purpose: an empty dock is the
+            // honest answer, not a surprise reseed.
+            log('muelle: all pins removed; dock stays empty');
+            return [];
+        }
+        if (entries.length > 0) {
+            // Only separators survived: that is the user's deliberate layout
+            // (removing apps never strips separators in roster.rs), so keep
+            // them rather than reseeding.
+            log(`muelle: keeping ${entries.length} separator(s), no apps`);
+            return entries;
+        }
+        log('muelle: no configured pin is installed; falling back to seed');
+    }
+    if (appCount === 0) {
+        for (const candidate of SEED_CANDIDATES) {
+            if (byId.has(candidate) && !seen.has(candidate))
+                entries.push(makeApp(candidate));
+            if (entries.length >= SEED_LIMIT)
+                break;
+        }
+        if (entries.length > 0)
+            log(`muelle: seeded ${entries.length} pins from installed apps`);
+        return entries;
+    }
+    log(`muelle: using ${entries.length} dock entries (${appCount} apps)`);
+    return entries;
 }
 
 // --- config: ~/.config/muelle/gnome-dock.json -------------------------------

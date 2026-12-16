@@ -19,6 +19,9 @@ import Gtk from 'gi://Gtk';
 const CONFIG_DIR = `${GLib.get_user_config_dir()}/muelle`;
 const CONFIG_PATH = `${CONFIG_DIR}/gnome-dock.json`;
 
+// Mirror of extension.js: separator ids stand in the pin list.
+const SEPARATOR_PREFIX = 'muelle:separator:';
+
 // Mirror of extension.js.
 const SEED_CANDIDATES = [
     'org.gnome.Nautilus',
@@ -176,7 +179,10 @@ export default class MuellePreferences extends ExtensionPreferences {
             cfg.pins = seedPins(); // show the effective first-run set
         const save = () => saveConfig(cfg);
         const byId = new Map(installedApps().map(a => [a.id, a]));
-        const nameOf = id => byId.get(id)?.name ?? id;
+        // Separator ids are not installed apps: label them, don't leak the
+        // raw id into the pin list.
+        const nameOf = id => id.startsWith(SEPARATOR_PREFIX)
+            ? 'Separator' : (byId.get(id)?.name ?? id);
 
         // --- Dock page (mirrors the Windows dock settings) --------------------
         const general = new Adw.PreferencesPage({

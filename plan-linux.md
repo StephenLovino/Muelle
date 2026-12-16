@@ -1172,6 +1172,29 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   is held while `_dragIndex ≥ 0`) and the bounce index drops when a drag
   starts. Load-verified in the nested shell (pointer paths can't be
   synthesised headlessly); reorder math verified by harness.
+- User separators ported (`roster.rs` `SEPARATOR_PREFIX` ids, issue #152):
+  separator ids stand in the pin list exactly where the user put them —
+  `collectApps` walks the pins in order, emitting separator entries
+  interleaved with installed apps (dedup by id, uninstalled apps skipped);
+  a separators-only list is kept as-is rather than reseeded (removing
+  apps never strips separators in roster.rs). Layout follows `layout.rs`:
+  a separator slot advances `separator_width(1) + 2·separator_margin(7)
+  + gap` and carries a line at 80% of the icon-band height, inset 10%
+  from the icon floor, on the same per-edge floor as icons; magnify gives
+  separators scale 1.0 ("icons grow from their base; dividers only move")
+  while the positional shift still applies. Hit-test: `icon_at` skips
+  separators and `separator_at` then counts a gap-wide reach around the
+  line (the 1px line is too thin to aim at). Click is a no-op
+  (`input.rs` `Role::Separator => None`); the separator's right-click menu
+  is Remove-from-Dock only, and the app menu gains Add Separator After
+  (roster rule: entry pinned, not a separator, and no separator already
+  after; id = first unused number from 1). Unpin and drag release tidy
+  adjacent separators (`tidy_separators` — the second of a pair goes);
+  separators are drag-reorder candidates (`drag_to` counts App and
+  Separator alike), never running (no indicator dot) and never labelled.
+  Prefs label separator ids "Separator". Verified in the nested shell with
+  a seeded config (3 apps + 3 separators incl. an adjacent pair):
+  `using 6 dock entries (3 apps)`, dock placed, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1208,7 +1231,10 @@ drag), the removal cue measures from the actor's edge-side boundary rather
 than Rust's magnified rise, and reordering uses rest centres, not magnified
 rects; Rust's merge-to-group (`MERGE_SIDE`), explorer exclusion and
 unpinned-running reorder paths have no GNOME counterpart yet (no
-groups/separators, all entries pinned); dark glass
+groups yet, all entries pinned); separators: Add Separator After applies
+via the ≤1s config-poll rebuild rather than the Rust immediate scene
+refresh, and `add_separator_after`'s group rule (`group_of(id)` as the
+top) collapses to the entry itself until groups land; dark glass
 only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
 
 ## 21. Glossary
