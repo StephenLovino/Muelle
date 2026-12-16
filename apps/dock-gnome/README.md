@@ -4,6 +4,14 @@ A macOS-style dock **inside** GNOME Shell: a dark glass strip pinned to the
 bottom of the primary monitor with elastic magnification, seeded from the
 same installed-app candidate list as `apps/dock-linux`.
 
+## Settings
+
+The gear icon next to the extension in Extension Manager opens the settings
+window (pins add/remove/reorder, magnify toggle, magnifier range and spring
+stiffness sliders). Changes are written to `~/.config/muelle/gnome-dock.json`
+and applied **live** — the shell extension watches that file, so no restart
+is needed for prefs; only new extension *code* needs logout/login.
+
 GNOME's Mutter implements neither layer-shell nor any docking protocol for
 third parties (plan-linux.md §4.3), so this is option B of that section: the
 dock re-implemented in GJS/St on top of `Main.layoutManager.addChrome`.
@@ -26,9 +34,13 @@ shell instead: `gnome-shell --nested` (it loads the same extensions; disable
 
 ## Deviations from the Rust dock (plan-linux.md §20)
 
-- **Pins**: seeded from `SEED_CANDIDATES` exactly like the Rust first run;
-  the config file (`$XDG_CONFIG_HOME/muelle/config.json`) is **not** read yet,
-  so the two docks seed identically but do not share edited pins.
+- **Pins**: the settings window edits `~/.config/muelle/gnome-dock.json`
+  (read live by the extension). The Rust dock's TOML config is a different
+  file and is not shared yet; without a prefs file the dock seeds from
+  `SEED_CANDIDATES` exactly like the Rust first run.
+- **Motion defaults are softer than the Rust scene** (range 3·icon = 144 px
+  vs 4.4·icon, spring omega 16 vs 30): the Rust numbers made the whole strip
+  dance on a ~10-icon dock. Both are sliders in the settings window.
 - **Monitors**: the primary monitor only; per-output docks land later.
 - **Reserved strip**: the chrome actor carries the magnification headroom,
   so mutter reserves ~82 px instead of the Rust exclusive zone (57 px resting

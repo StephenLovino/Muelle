@@ -1,0 +1,347 @@
+// Muelle settings window — the gear icon next to the extension in
+// Extension Manager. Everything here is written to
+// ~/.config/muelle/gnome-dock.json, which the shell extension watches and
+// applies live (no restart): pins rebuild the strip, motion sliders retune
+// the animation in place.
+//
+// The config shape and defaults mirror extension.js (loadConfig there), and
+// SEED_CANDIDATES/SEED_LIMIT mirror app_config seeding, so the pin list
+// shown on a first run matches what the dock actually displays.
+
+import {ExtensionPreferences} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+import Adw from 'gi://Adw';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk';
+
+const CONFIG_DIR = `${GLib.get_user_config_dir()}/muelle`;
+const CONFIG_PATH = `${CONFIG_DIR}/gnome-dock.json`;
+
+// Mirror of extension.js.
+const SEED_CANDIDATES = [
+    'org.gnome.Nautilus',
+    'firefox',
+    'firefox_firefox',
+    'org.mozilla.firefox',
+    'chromium',
+    'chromium-browser',
+    'google-chrome',
+    'org.gnome.TextEditor',
+    'org.gnome.Terminal',
+    'org.gnome.Settings',
+    'gnome-control-center',
+    'org.gnome.SystemMonitor',
+    'org.gnome.FileRoller',
+    'file-roller',
+    'org.gnome.Evince',
+    'evince',
+    'thunar',
+    'org.xfce.Thunar',
+    'nemo',
+    'dolphin',
+    'org.kde.dolphin',
+    'konsole',
+    'org.kde.konsole',
+    'code',
+    'codium',
+    'spotify',
+    'vlc',
+    'org.videolan.VLC',
+    'gimp',
+    'org.gimp.GIMP',
+    'inkscape',
+    'org.inkscape.Inkscape',
+    'blender',
+    'org.blender.Blender',
+    'steam',
+];
+const SEED_LIMIT = 10;
+const DEFAULTS = {magnify: true, range: 144, stiffness: 16};
+
+function loadConfig() {
+    let raw = {};
+    try {
+        const file = Gio.File.new_for_path(CONFIG_PATH);
+        if (file.query_exists(null)) {
+            const [ok, bytes] = file.load_contents(null);
+            if (ok)
+                raw = JSON.parse(new TextDecoder().decode(bytes));
+        }
+    } catch (e) {
+        logError(e, 'muelle: could not read config; showing defaults');
+    }
+    return {
+        pins: Array.isArray(raw.pins) ? raw.pins.slice() : null,
+        magnify: typeof raw.magnify === 'boolean' ? raw.magnify : DEFAULTS.magnify,
+        range: typeof raw.range === 'number' ? raw.range : DEFAULTS.range,
+        stiffness: typeof raw.stiffness === 'number' ? raw.stiffness : DEFAULTS.stiffness,
+    };
+}
+
+function saveConfig(cfg) {
+    try {
+        GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
+        const bytes = new TextEncoder().encode(`${JSON.stringify(cfg, null, 2)}\n`);
+        Gio.File.new_for_path(CONFIG_PATH).replace_contents(
+            bytes, null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    } catch (e) {
+        logError(e, 'muelle: could not save config');
+    }
+}
+
+/** Installed apps as {id, name}, de-duplicated, sorted by name. */
+function installedApps() {
+    const byId = new Map();
+    for (const info of Gio.AppInfo.get_all()) {
+        const raw = info.get_id();
+        if (!raw || info.get_should_show() === false)
+            continue;
+        const id = raw.endsWith('.desktop') ? raw.slice(0, -8) : raw;
+        if (!byId.has(id))
+            byId.set(id, {id, name: info.get_display_name() ?? id});
+    }
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** The pins a fresh dock would show (extension.js SEED_CANDIDATES pass). */
+function seedPins() {
+    const installed = new Set(installedApps().map(a => a.id));
+    const ids = [];
+    for (const candidate of SEED_CANDIDATES) {
+        if (installed.has(candidate) && !ids.includes(candidate))
+            ids.push(candidate);
+        if (ids.length >= SEED_LIMIT)
+            break;
+    }
+    return ids;
+}
+
+export default class MuellePreferences extends ExtensionPreferences {
+    constructor(metadata) {
+        super(metadata);
+    }
+
+    fillPreferencesWindow(window) {
+        const cfg = loadConfig();
+        if (!cfg.pins)
+            cfg.pins = seedPins(); // show the effective first-run set
+        const save = () => saveConfig(cfg);
+        const byId = new Map(installedApps().map(a => [a.id, a]));
+        const nameOf = id => byId.get(id)?.name ?? id;
+
+        // --- General page --------------------------------------------------
+        const general = new Adw.PreferencesPage({
+            title: 'General',
+            icon_name: 'preferences-system-symbolic',
+        });
+
+        const behavior = new Adw.PreferencesGroup({
+            title: 'Behavior',
+            description: 'How the dock reacts to the pointer.',
+        });
+        const magnifyRow = new Adw.SwitchRow({
+            title: 'Magnify icons on hover',
+            subtitle: 'The elastic-band effect; off gives a plain strip.',
+        });
+        magnifyRow.set_active(cfg.magnify);
+        magnifyRow.connect('notify::active', () => {
+            cfg.magnify = magnifyRow.get_active();
+            save();
+        });
+        behavior.add(magnifyRow);
+        general.add(behavior);
+
+        const motion = new Adw.PreferencesGroup({
+            title: 'Motion',
+            description: 'Tune the magnifier live — the dock updates as you drag.',
+        });
+        const rangeRow = new Adw.SpinRow({
+            title: 'Magnifier range (px)',
+            subtitle: 'How far from the cursor the magnification reaches. '
+                + 'Smaller means less movement.',
+            adjustment: new Gtk.Adjustment({
+                lower: 96, upper: 288, step_increment: 8,
+                page_increment: 32, value: cfg.range,
+            }),
+        });
+        rangeRow.set_digits(0);
+        rangeRow.connect('notify::value', () => {
+            cfg.range = rangeRow.get_value();
+            save();
+        });
+        motion.add(rangeRow);
+
+        const stiffnessRow = new Adw.SpinRow({
+            title: 'Spring stiffness',
+            subtitle: 'Higher is snappier, lower is slower and smoother.',
+            adjustment: new Gtk.Adjustment({
+                lower: 8, upper: 40, step_increment: 1,
+                page_increment: 4, value: cfg.stiffness,
+            }),
+        });
+        stiffnessRow.set_digits(0);
+        stiffnessRow.connect('notify::value', () => {
+            cfg.stiffness = stiffnessRow.get_value();
+            save();
+        });
+        motion.add(stiffnessRow);
+        general.add(motion);
+
+        // --- Pins page -------------------------------------------------------
+        const pinsPage = new Adw.PreferencesPage({
+            title: 'Pins',
+            icon_name: 'user-bookmarks-symbolic',
+        });
+        const pinsGroup = new Adw.PreferencesGroup({
+            title: 'Pinned apps',
+            description: 'Dock order, left to right. Removing every pin '
+                + 'restores the default set.',
+        });
+        pinsPage.add(pinsGroup);
+
+        const list = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 4,
+            margins_top: 6, margins_bottom: 6,
+            margins_start: 12, margins_end: 12,
+        });
+        pinsGroup.add(list);
+
+        const refreshList = () => {
+            let child = list.get_first_child();
+            while (child) {
+                const next = child.get_next_sibling();
+                list.remove(child);
+                child = next;
+            }
+            cfg.pins.forEach((id, i) => {
+                const row = new Gtk.Box({
+                    orientation: Gtk.Orientation.HORIZONTAL,
+                    spacing: 6,
+                });
+                const label = new Gtk.Label({label: nameOf(id), xalign: 0, hexpand: true});
+                const up = new Gtk.Button({
+                    icon_name: 'go-up-symbolic', tooltip_text: 'Move up'});
+                const down = new Gtk.Button({
+                    icon_name: 'go-down-symbolic', tooltip_text: 'Move down'});
+                const remove = new Gtk.Button({
+                    icon_name: 'user-trash-symbolic', tooltip_text: 'Remove pin'});
+                up.set_sensitive(i > 0);
+                down.set_sensitive(i < cfg.pins.length - 1);
+                up.connect('clicked', () => {
+                    const swap = cfg.pins[i - 1];
+                    cfg.pins[i - 1] = cfg.pins[i];
+                    cfg.pins[i] = swap;
+                    save();
+                    refreshList();
+                });
+                down.connect('clicked', () => {
+                    const swap = cfg.pins[i + 1];
+                    cfg.pins[i + 1] = cfg.pins[i];
+                    cfg.pins[i] = swap;
+                    save();
+                    refreshList();
+                });
+                remove.connect('clicked', () => {
+                    cfg.pins.splice(i, 1);
+                    save();
+                    refreshList();
+                });
+                row.append(label);
+                row.append(up);
+                row.append(down);
+                row.append(remove);
+                list.append(row);
+            });
+        };
+
+        const addButton = new Gtk.Button({label: 'Add app…'});
+        addButton.connect('clicked',
+            () => this._openAddDialog(window, cfg, save, refreshList));
+        pinsGroup.add(addButton);
+
+        refreshList();
+        window.add(general);
+        window.add(pinsPage);
+    }
+
+    _openAddDialog(window, cfg, save, onChanged) {
+        const dialog = new Adw.Window({
+            transient_for: window,
+            modal: true,
+            title: 'Add an app',
+            default_width: 420,
+            default_height: 460,
+        });
+        const box = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 12,
+            margins_top: 12, margins_bottom: 12,
+            margins_start: 12, margins_end: 12,
+        });
+        dialog.set_content(box);
+
+        const entry = new Gtk.Entry({placeholder_text: 'Search apps…', hexpand: true});
+        box.append(entry);
+
+        const store = new Gio.ListStore();
+        const selection = new Gtk.SingleSelection({model: store, autoselect: true});
+        const factory = new Gtk.SignalListItemFactory();
+        factory.connect('setup', (_f, item) => {
+            const label = new Gtk.Label({xalign: 0});
+            item.set_child(label);
+        });
+        factory.connect('bind', (_f, item) => {
+            item.get_child().set_label(item.get_item().name);
+        });
+        const listView = new Gtk.ListView({
+            factory,
+            model: selection,
+            single_click_activate: true,
+        });
+        const scroll = new Gtk.ScrolledWindow({vexpand: true});
+        scroll.set_child(listView);
+        box.append(scroll);
+
+        const all = installedApps();
+        const refresh = () => {
+            const q = entry.get_text().toLowerCase();
+            store.remove_all();
+            for (const app of all) {
+                if (cfg.pins.includes(app.id))
+                    continue;
+                if (q && !app.name.toLowerCase().includes(q)
+                        && !app.id.toLowerCase().includes(q))
+                    continue;
+                store.append(app);
+            }
+        };
+        entry.connect('changed', refresh);
+
+        const addSelected = () => {
+            const app = selection.get_selected_item();
+            if (!app)
+                return;
+            cfg.pins.push(app.id);
+            save();
+            onChanged();
+            dialog.close();
+        };
+
+        const buttons = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
+        buttons.set_halign(Gtk.Align.END);
+        const cancel = new Gtk.Button({label: 'Cancel'});
+        cancel.connect('clicked', () => dialog.close());
+        const add = new Gtk.Button({label: 'Add', css_classes: ['suggested-action']});
+        add.connect('clicked', addSelected);
+        buttons.append(cancel);
+        buttons.append(add);
+        box.append(buttons);
+
+        listView.connect('activate', addSelected);
+        refresh();
+        dialog.present();
+    }
+}
