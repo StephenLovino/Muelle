@@ -19,6 +19,7 @@ muelle-core = { path = "crates/muelle-core" }
 muelle-search = { path = "crates/muelle-search" }
 muelle-xdg = { path = "crates/muelle-xdg" }
 muelle-shell = { path = "crates/muelle-shell" }
+muelle-wayland = { path = "crates/muelle-wayland" }
 
 [workspace.lints.clippy]
 perf = { level = "deny", priority = -1 }

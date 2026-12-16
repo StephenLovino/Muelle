@@ -1027,6 +1027,8 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 | D-13 | Settings backend fully Windows-gated in Phase 0; the platform split lands with Phases 1/5 | 5.8, 7.3 |
 | D-14 | `muelle-xdg` ships base dirs, desktop entries, Exec, icon themes and the matcher first; Trash, user-dirs, recently-used and autostart land with Phases 4–5 | 7.2 |
 | D-15 | The search hotkey keeps its Windows VK representation until Phase 8; the platform-neutral migration waits for the search port | 7.5 |
+| D-16 | Phase 2 renders at integer output scale only; fractional scaling and `wp_viewporter` are detected but unused until Phase 3 | 5.3, 7.2 |
+| D-17 | The dock position is Bottom only in Phase 2; other configured positions log a warning and fall back | 7.2 |
 
 ---
 
@@ -1062,6 +1064,32 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
 - 43 tests in `muelle-xdg` (32 unit + 11 integration) plus the existing 71 config tests pass on Linux; `muelle-xdg` also compiles for `x86_64-pc-windows-msvc`.
 
 **Deferred**: Trash, `user-dirs.dirs`, `recently-used.xbel` and autostart parsing (D-14, they land with Phases 4–5); the search hotkey migration (D-15, Phase 8).
+
+### Phase 2 (partial) — `muelle-wayland` compositor layer and the `dock-linux` app, 2026-12-16
+
+**Done**
+
+- `crates/muelle-wayland` (4 unit tests):
+  - `capabilities`: probes the registered globals into `BlurSupport { None, ExtBackgroundEffect, KdeBlur }` plus the layer-shell requirement; `usable()` gates the dock and `describe()` feeds the diagnostic.
+  - `layer`: `DockSurface` over `zwlr_layer_shell_v1` — Top layer, Bottom anchor, keyboard none, exclusive zone, size ack/commit via `ack` + `mark_configured`.
+  - `buffer`: SHM `Pool` on a memfd, `ftruncate`d up front so the server mmaps at pool creation, one `abgr8888` buffer per frame.
+  - `blur`: `ExtBlur` (`ext_background_effect_surface_v1`) and `KdeBlur` (`org_kde_kwin_blur`) wrappers, chosen by `Capabilities`.
+  - `output`: `OutputInfo` and the integer-scale helper.
+- `apps/dock-linux` (bin `muelle-linux`, 10 unit tests): calloop loop over a duplicate of the Wayland fd; one dock per `wl_output`; pointer enter/motion/leave/button drive the `muelle-core` spring magnifier and the tiny-skia renderer (glass palette, cubic-Bézier rounded rect, nearest-neighbour blit); icons resolve through `muelle-xdg` (SVG via resvg, PNG via tiny-skia, cached per spec+size); launches expand `Exec` and spawn detached (`setsid`, null stdio), URLs via `xdg-open`; logs to stderr plus `$XDG_STATE_HOME/muelle/muelle.log`; `--snapshot <path> [--scale N]` renders headlessly for compositors without layer-shell and for CI.
+- `muelle-xdg` icon-theme fixes found on the real machine (Zorin OS): shipped themes separate `Directories=` with commas (the parser split on `;` only); every search root carrying a theme — and `hicolor` — now joins the chain, so a user-local `hicolor` no longer shadows the system one; `size/context` entries are complete directories.
+- Geometry: the surface carries the magnification headroom above the resting strip; glass and icons share one bottom-anchored offset, so magnified icons pop over windows without shifting the resting row.
+- Verified on this machine: `--snapshot` renders 9 seeded pins with real theme icons at scale 2; `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets` zero errors; every workspace test suite passes.
+
+**Deviations / decisions**
+
+- Integer scale only (D-16): fractional scaling and `wp_viewporter` are detected in the capability probe but unused; the dock maps logical pixels at the output's integer factor.
+- Bottom position only (D-17): a configured Left/Top/Right logs a warning and falls back to Bottom until Phase 3.
+- Appearance `Auto` resolves to the dark glass palette in Phase 2 (the light palette exists behind `palette(false)`); the settings UI arrives with Phase 5.
+- First-run seed is a candidate list intersected with installed system entries, capped at 10, kept in memory until the config write lands in Phase 4.
+- `Terminal=true` spawns the entry's `Exec` directly; the terminal wrapper and systemd scopes land later (D-09 territory).
+- Deferred to Phases 3–5: running-app indicators, hover labels, widgets, auto-hide, drag-and-drop, panel takeover.
+- Click launches on press (no drag threshold); a dock surface close ends the loop on that output.
+- Mutter/GNOME has no layer-shell: `run()` fails with a diagnostic naming the globals seen and pointing at a wlroots compositor (sway, Hyprland) or a GNOME extension; `--snapshot` keeps working there.
 
 ---
 

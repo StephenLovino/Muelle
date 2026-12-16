@@ -8,6 +8,11 @@ publish = false
 [lints]
 workspace = true
 
-# Linux-only compositor layer (plan-linux.md §7.2). Dependencies land with the
-# phases that need them (wayland-client, smithay-client-toolkit, calloop, ...).
+# Linux-only compositor layer (plan-linux.md §7.2): wayland-client is the
+# pure-Rust backend, no libwayland (D-03).
 [target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+libc = "0.2"
