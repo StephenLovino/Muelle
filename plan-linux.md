@@ -1250,6 +1250,28 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   a real directory (150 entries, dirs-first, null for a missing path);
   nested shell verified with a seeded config (1 app + 1 folder): `using 2
   dock entries (2 apps)`, dock placed, zero JS errors.
+- FolderStackView ported (`dock/src/folder_stack_view.rs` + `app/folders.rs`
+  `open_folder_stack`): a Grid/Fan pinned folder now opens the detached glass
+  panel on `Main.uiGroup` at stage coords (List keeps the popup menu). The
+  panel is laid out by faithful ports of the pure Rust math —
+  `grid_dimensions`, `compute_grid_layout`, `compute_fan_layout`, the
+  `compute_layout` fan-fit dispatcher, `hit_grid`, `visible_row_range`,
+  `clamp_scroll`, `scrollbar_thumb_height`, `contains` and `round`
+  (half-away-from-zero) — unit-tested in node against hand-computed cases (43
+  assertions: column picks, bounds clamping, fan fit/fallback, hit regions,
+  thumb height, rounding). The stack scale is iconSize/48 (the shell has no
+  DPI scale); Grid renders virtualized icon cells (visible rows ± buffer, a
+  back header only when navigated into a subfolder, an "Open" footer, a
+  scrollbar) with discrete wheel scrolling; Fan arranges the items on a
+  macOS-style arc above the anchor with name pills. Both open with a 200ms
+  ease-out-cubic fade (the fan additionally flies from the anchor with a 22ms
+  per-item stagger). Clicking a folder item navigates into it (pushing the nav
+  stack), a file item opens it and closes, the footer opens the current
+  folder, Back/Escape goes back / closes, and an outside click (panel ∪ dock ∪
+  anchor) closes; the dock's hide timer is held while the stack is up.
+  Verified in the nested shell with a seeded grid+fan config: `using 4 dock
+  entries`, grid opens → navigate into a subfolder → back → close, fan opens →
+  close, zero JS errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed
@@ -1297,9 +1319,16 @@ no merge-target highlight while dragging (the Rust scene draws a `merge`
 ShapeVisual over `Frame.target`), the merge is offered silently; merges,
 ungroups and group creation apply via the ≤1s config-poll rebuild; the
 tile rim is a flat 0.41-alpha white line standing in for Rust's
-top-to-bottom gradient; folders: every view (Grid/Fan/List) opens the same
-popup list — the detached glass Grid/Fan FolderStackView window has no
-GNOME counterpart yet; menu check state is a "✓ " prefix rather than native
+top-to-bottom gradient; folders: List opens the popup menu while Grid/Fan
+open the detached glass FolderStackView panel (`folder_stack_view.rs`
+ported) — its scale is iconSize/48 (the shell has no DPI scale of its own),
+the typography and 22px panel radius are CSS-fixed (they do not scale with
+the stack), the wheel scrolls in discrete 56px steps (no smooth deltas),
+out-of-range cells are hidden rather than clipped (`clip-to-content` is
+unbound on St.Widget), keyboard dismiss (Escape/Back) is best-effort through
+a global stage listener, and the dock stays put while the stack is open
+(Rust re-arms the hide timer, so the dock can hide beneath an open stack);
+menu check state is a "✓ " prefix rather than native
 check marks; Date Added falls back to modification time (GLib exposes no
 reliable birth time); dotfiles are skipped as the HIDDEN|SYSTEM stand-in;
 paths match case-sensitively on Linux (Rust `eq_ignore_ascii_case`);

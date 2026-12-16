@@ -55,3 +55,68 @@
 .muelle-group-badge {
     color: rgba(245, 248, 252, 0.961);
 }
+
+/* Folder stack panel (folder_stack_view.rs): the same dark glass material as
+ * the dock strip, at PANEL_RADIUS 22. The radius, font sizes and ink colours
+ * are CSS-fixed (the stack scale drives geometry in extension.js, not these —
+ * deviation, plan-linux.md §20). Ink::Light = rgba(255,255,255,0.94). */
+.muelle-stack {
+    background-color: rgba(30, 30, 35, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 22px;
+}
+
+/* Back header + title (only when navigated into a subfolder). */
+.muelle-stack-header {
+    border-bottom: 1px solid rgba(255, 255, 255, 0.133); /* 34/255 */
+}
+
+.muelle-stack-back {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.muelle-stack-title {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+/* Grid cell: rounded plate, lightens on hover (rgba(255,255,255,36)). */
+.muelle-stack-cell {
+    border-radius: 12px;
+}
+
+.muelle-stack-cell:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+
+.muelle-stack-cell-label {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 11.5px;
+    text-align: center;
+}
+
+/* Footer "Open" row. */
+.muelle-stack-footer {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 12px;
+}
+
+/* Scrollbar thumb (rgba(255,255,255,110)); geometry is set in extension.js. */
+.muelle-stack-thumb {
+    background-color: rgba(255, 255, 255, 0.431);
+    border-radius: 999px;
+}
+
+/* Fan icon: a soft glow stands in for FAN_GLOW (the Rust halo). */
+.muelle-fan-icon {
+    icon-drop-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+.muelle-fan-label {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 12px;
+    text-align: right;
+}

@@ -354,14 +354,41 @@ function pinStamp(apps) {
 // real folders pinned to the dock's right section. A folder's id IS its path;
 // it is never dragged (input.rs is_draggable is App|Group|Separator), never a
 // merge target (drag.rs scans App|Group), and never a reorder anchor. Clicking
-// opens its contents; the right-click menu sorts and views them. Windows shows
-// Grid/Fan as a detached glass window and List as a native menu; this port
-// shows all three as the same popup list (deviation — plan-linux.md §20).
+// opens its contents: List as a sorted popup menu, Grid/Fan in the detached
+// glass stack panel (folder_stack_view.rs, ported below).
 const FOLDER_VIEWS = ['fan', 'list', 'grid'];
 const FOLDER_SORTS = ['dateAdded', 'dateModified', 'kind', 'name'];
 const FOLDER_VIEW_DEFAULT = 'grid';
 const FOLDER_SORT_DEFAULT = 'name';
 const FOLDER_NAME_CHARS = 64; // folder_menu.rs NAME_CHARS
+
+// folder_stack_view.rs metrics; every value multiplies by the stack scale
+// (iconSize / 48 — the shell has no DPI scale of its own, deviation §20).
+const STACK_LIFT = 12.0;
+const STACK_MARGIN = 12.0;
+const STACK_PANEL_RADIUS = 22.0; // CSS-fixed (stylesheet.css), not scaled
+const STACK_GRID_PADDING = 16.0;
+const STACK_GRID_GAP = 8.0;
+const STACK_CELL_WIDTH = 84.0;
+const STACK_CELL_HEIGHT = 84.0;
+const STACK_ICON_SIZE = 48.0;
+const STACK_ICON_TOP = 8.0;
+const STACK_LABEL_GAP = 5.0;
+const STACK_HEADER_HEIGHT = 32.0;
+const STACK_FOOTER_HEIGHT = 34.0;
+const STACK_MAX_VISIBLE_ROWS = 4;
+const STACK_SCROLLBAR_WIDTH = 4.0;
+const STACK_SCROLLBAR_MARGIN = 6.0;
+const STACK_WHEEL_STEP = 56.0;
+const STACK_OPEN_MS = 200; // OPEN_SECONDS 0.20, ease-out cubic
+const STACK_STAGGER_MS = 22; // STAGGER_SECONDS 0.022 per fan item
+const STACK_MAX_ITEMS = 500; // MAX_STACK_ITEMS
+const FAN_MAX = 10;
+const FAN_SPACING = 14.0;
+const FAN_LABEL_MAX = 220.0;
+const FAN_LABEL_GAP = 10.0;
+const FAN_CURVE = 0.6;
+const FAN_GLOW = 6.0;
 
 /** app/folders.rs normalize_folder_path: trim, drop trailing separators,
  * reject empty and control characters. Linux paths have no drive root, so the
@@ -413,16 +440,20 @@ function naturalCompare(a, b) {
  * dot-entries (the HIDDEN|SYSTEM stand-in — folder.rs list_stack). `kind` is
  * '' for a folder, else the lowercased extension. A symlink resolves like
  * Rust's fs::metadata (a link to a folder opens as one). Returns null when
- * the path cannot be listed (the popup then says "Folder unavailable"). */
-function listFolder(path) {
+ * the path cannot be listed (the popup then says "Folder unavailable").
+ * `withIcons` adds each item's themed GIcon (standard::icon — the stack
+ * panel's cells; the list popup does not need it). */
+function listFolder(path, withIcons = false) {
     try {
         const dir = Gio.File.new_for_path(path);
         if (!dir.query_exists(null))
             return null;
         const base = path.replace(/\/+$/, '');
+        const attrs = withIcons
+            ? 'standard::name,standard::type,standard::icon,time::modified'
+            : 'standard::name,standard::type,time::modified';
         const enumerable = dir.enumerate_children(
-            'standard::name,standard::type,time::modified',
-            Gio.FileQueryInfoFlags.NONE, null);
+            attrs, Gio.FileQueryInfoFlags.NONE, null);
         const items = [];
         let child;
         while ((child = enumerable.next_file(null))) {
@@ -449,7 +480,10 @@ function listFolder(path) {
                 if (at > 0)
                     kind = name.slice(at + 1).toLowerCase();
             }
-            items.push({name, path: itemPath, isDir, kind, mtime});
+            const item = {name, path: itemPath, isDir, kind, mtime};
+            if (withIcons)
+                item.icon = child.get_icon();
+            items.push(item);
         }
         return items;
     } catch (e) {
@@ -474,6 +508,227 @@ function sortFolderItems(items, sort) {
     else // name (default)
         arr.sort((a, b) => foldersFirst(a, b) || byName(a, b));
     return arr;
+}
+
+// --- folder_stack_view.rs layout math (pure; unit-tested against the port) --
+
+/** f32::round: halves away from zero (Math.round rounds half up). */
+function roundHalfAway(v) {
+    return v < 0 ? -Math.round(-v) : Math.round(v);
+}
+
+function stackContains(rect, x, y) {
+    return x >= rect.left && x < rect.right
+        && y >= rect.top && y < rect.bottom;
+}
+
+/** grid_dimensions: the preferred column count by item count, capped by the
+ * room on screen; rows derive from the columns. */
+function stackGridDimensions(count, maxCols, maxRows) {
+    let preferred;
+    if (count === 0) {
+        preferred = 3;
+    } else if (count <= 2) {
+        preferred = 2;
+    } else if (count === 3) {
+        preferred = 3;
+    } else if (count === 4) {
+        preferred = 2;
+    } else if (count <= 9) {
+        preferred = 3;
+    } else if (count <= 16) {
+        preferred = 4;
+    } else {
+        preferred = 5;
+    }
+    const cols = Math.max(1, Math.min(preferred, Math.max(maxCols, 1)));
+    const totalRows = count === 0 ? 1 : Math.ceil(count / cols);
+    const visibleRows = Math.max(1, Math.min(totalRows, Math.max(maxRows, 1)));
+    return [cols, totalRows, visibleRows];
+}
+
+/** compute_grid_layout: panel bounds per dock edge (anchor beside/above the
+ * icon), cell metrics, viewport/content heights and the scroll range. All
+ * `.round()`/`as usize` casts ported (saturating at 0, then clamped). */
+function stackGridLayout(screen, anchor, edge, scale, count, hasHeader) {
+    const margin = roundHalfAway(STACK_MARGIN * scale);
+    const lift = roundHalfAway(STACK_LIFT * scale);
+    const pad = roundHalfAway(STACK_GRID_PADDING * scale);
+    const gap = roundHalfAway(STACK_GRID_GAP * scale);
+    const cellW = roundHalfAway(STACK_CELL_WIDTH * scale);
+    const cellH = roundHalfAway(STACK_CELL_HEIGHT * scale);
+    const headerH = hasHeader ? roundHalfAway(STACK_HEADER_HEIGHT * scale) : 0;
+    const footerH = roundHalfAway(STACK_FOOTER_HEIGHT * scale);
+
+    const screenW = (screen.right - screen.left) - 2 * margin;
+    const availH = Math.max(
+        edge === 'bottom'
+            ? (anchor.top - screen.top) - lift - margin
+            : (screen.bottom - screen.top) - 2 * margin,
+        cellH + 2 * pad + headerH + footerH);
+
+    const maxCols = Math.min(5, Math.max(1,
+        Math.floor((screenW - 2 * pad + gap) / (cellW + gap))));
+    const maxRows = Math.min(STACK_MAX_VISIBLE_ROWS, Math.max(1,
+        Math.floor((availH - headerH - footerH - 2 * pad + gap)
+                   / (cellH + gap))));
+
+    const [cols, totalRows, visibleRows] = stackGridDimensions(count, maxCols, maxRows);
+
+    const width = roundHalfAway(2 * pad + cols * cellW
+        + Math.max(0, cols - 1) * gap);
+    const viewportHeight = roundHalfAway(2 * pad + visibleRows * cellH
+        + Math.max(0, visibleRows - 1) * gap);
+    const contentHeight = roundHalfAway(2 * pad + totalRows * cellH
+        + Math.max(0, totalRows - 1) * gap);
+    const maxScroll = Math.max(0, contentHeight - viewportHeight);
+    const totalHeight = roundHalfAway(headerH + viewportHeight + footerH);
+
+    const clampN = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+    let left, top;
+    if (edge === 'bottom') {
+        const center = (anchor.left + anchor.right) / 2.0;
+        left = clampN(roundHalfAway(center - width / 2.0),
+                      screen.left + margin,
+                      Math.max(screen.right - margin - width, screen.left + margin));
+        top = Math.max(roundHalfAway(anchor.top - lift - totalHeight),
+                       screen.top + margin);
+    } else {
+        const centerY = (anchor.top + anchor.bottom) / 2.0;
+        top = clampN(roundHalfAway(centerY - totalHeight / 2.0),
+                     screen.top + margin,
+                     Math.max(screen.bottom - margin - totalHeight, screen.top + margin));
+        if (edge === 'left')
+            left = Math.min(roundHalfAway(anchor.right + lift),
+                            Math.max(screen.right - margin - width, screen.left + margin));
+        else
+            left = Math.max(roundHalfAway(anchor.left - lift - width),
+                            screen.left + margin);
+    }
+
+    return {
+        bounds: {left, top, right: left + width, bottom: top + totalHeight},
+        width, totalHeight, cols, totalRows, cellW, cellH, gap, pad,
+        viewportTop: headerH, viewportHeight, contentHeight, maxScroll,
+        headerRect: hasHeader
+            ? {left: 0, top: 0, right: width, bottom: headerH} : null,
+        footerRect: {
+            left: 0,
+            top: headerH + viewportHeight,
+            right: width,
+            bottom: totalHeight,
+        },
+    };
+}
+
+/** compute_fan_layout: the curved macOS fan above the anchor — icons ride
+ * x = center − icon/2 + curve·ratio², one pitch apart upward; the bounds
+ * reserve the label pill to the left and clamp to the screen. */
+function stackFanLayout(screen, center, bottom, scale, icon, count) {
+    const pitch = icon + FAN_SPACING * scale;
+    const curve = FAN_CURVE * icon;
+    const margin = STACK_MARGIN * scale;
+    const left = center - icon / 2.0 - (FAN_LABEL_GAP + FAN_LABEL_MAX) * scale - margin;
+    const right = center + curve + icon / 2.0 + margin;
+    const top = bottom - Math.max(0, count - 1) * pitch - icon - margin;
+    const width = Math.ceil(right - left);
+    const fitted = Math.min(Math.max(roundHalfAway(left), screen.left),
+                            Math.max(screen.right - width, screen.left));
+    const bounds = {
+        left: fitted,
+        top: Math.floor(top),
+        right: fitted + width,
+        bottom: Math.ceil(bottom + margin),
+    };
+    const icons = [];
+    for (let index = 0; index < count; index++) {
+        const ratio = count > 1 ? index / (count - 1) : 0.0;
+        const x = roundHalfAway(center - icon / 2.0 + curve * ratio * ratio
+                                - bounds.left);
+        const y = roundHalfAway(bottom - icon - index * pitch - bounds.top);
+        icons.push({
+            left: x, top: y,
+            right: roundHalfAway(x + icon), bottom: roundHalfAway(y + icon),
+        });
+    }
+    return {bounds, icons};
+}
+
+/** compute_layout: the fan only where Rust allows it — horizontal edge,
+ * root level, 1..=FAN_MAX items that vertically fit above the anchor;
+ * everything else (including Fan when it cannot fit) is the grid. */
+function stackLayout(place, viewMode, count, hasHeader) {
+    if (viewMode === 'fan' && !hasHeader
+            && place.edge !== 'left' && place.edge !== 'right'
+            && count > 0 && count <= FAN_MAX) {
+        const center = (place.anchor.left + place.anchor.right) / 2.0;
+        const bottom = place.anchor.top - STACK_LIFT * place.scale;
+        const pitch = place.icon + FAN_SPACING * place.scale;
+        const room = bottom - place.screen.top
+                     - STACK_MARGIN * place.scale - place.icon;
+        const fits = Math.max(Math.floor(room / pitch), -1) + 1;
+        if (count <= fits) {
+            const fan = stackFanLayout(place.screen, center, bottom,
+                                       place.scale, place.icon, count);
+            return {mode: 'fan', ...fan};
+        }
+    }
+    const grid = stackGridLayout(place.screen, place.anchor, place.edge,
+                                 place.scale, count, hasHeader);
+    return {mode: 'grid', ...grid};
+}
+
+/** hit_grid: header (back) → footer (open) → cell by row/col with the
+ * scroll offset; returns {target: 'back'|'footer'|'item', index?} | null. */
+function stackHitGrid(grid, count, scrollY, x, y) {
+    if (grid.headerRect && stackContains(grid.headerRect, x, y))
+        return {target: 'back'};
+    if (stackContains(grid.footerRect, x, y))
+        return {target: 'footer'};
+    if (count === 0)
+        return null;
+    if (y < grid.viewportTop || y >= grid.viewportTop + grid.viewportHeight)
+        return null;
+    const relX = x - grid.pad;
+    const relY = (y - grid.viewportTop) + scrollY - grid.pad;
+    if (relX < 0 || relY < 0)
+        return null;
+    const strideX = grid.cellW + grid.gap;
+    const strideY = grid.cellH + grid.gap;
+    const col = Math.floor(relX / strideX);
+    const row = Math.floor(relY / strideY);
+    if (col >= grid.cols || row >= grid.totalRows)
+        return null;
+    const inCellX = relX - col * strideX;
+    const inCellY = relY - row * strideY;
+    if (inCellX > grid.cellW || inCellY > grid.cellH)
+        return null;
+    const index = row * grid.cols + col;
+    return index < count ? {target: 'item', index} : null;
+}
+
+/** visible_row_range: the rows inside the viewport, ±1 buffer (the Rust
+ * virtualization keeps ±2/±3 around it when materializing cells). */
+function stackVisibleRowRange(scrollY, viewportHeight, pad, cellH, gap, totalRows) {
+    if (totalRows === 0)
+        return [0, 0];
+    const stride = Math.max(1.0, cellH + gap);
+    const topRow = Math.max(0, Math.floor((scrollY - pad) / stride));
+    const bottomRow = Math.max(0, Math.floor((scrollY + viewportHeight - pad) / stride));
+    const first = Math.max(0, topRow - 1);
+    const last = Math.min(totalRows - 1, bottomRow + 1);
+    return [first, last];
+}
+
+function stackClampScroll(next, maxScroll) {
+    return Math.min(Math.max(next, 0.0), Math.max(0.0, maxScroll));
+}
+
+function stackScrollbarThumbHeight(viewportHeight, contentHeight, minHeight) {
+    if (contentHeight <= 0.0)
+        return minHeight;
+    const ratio = Math.min(Math.max(viewportHeight / contentHeight, 0.0), 1.0);
+    return Math.min(Math.max(viewportHeight * ratio, minHeight), viewportHeight);
 }
 
 // --- math ports: muelle-core::{magnify,spring} ----------------------------
@@ -809,6 +1064,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._dragRemoving = false;
         this._dragMerge = null; // entry id the drag hovers for a group merge
         this._notifyPins = null; // set by the extension; avoids a rebuild
+        this._folderStack = null; // the open Grid/Fan folder panel, if any
 
         this.connect('enter-event', this._onEnter.bind(this));
         this.connect('motion-event', this._onMotion.bind(this));
@@ -817,6 +1073,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this.connect('button-release-event', this._onRelease.bind(this));
         this.connect('destroy', () => {
             this._closeAppMenu();
+            this._closeFolderStack();
             this._cancelHide();
             this._stopWatch();
             this._stopTicks();
@@ -1272,6 +1529,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // _isHidden() guard in _scheduleHide must skip.
         this._slideSpring.target = 1.0;
         this._closeAppMenu();
+        this._closeFolderStack();
         this._hover = false;
         this._hoverIndex = -1;
         this._cursor = null;
@@ -1288,7 +1546,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._hideId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HIDE_DELAY_MS, () => {
             this._hideId = 0;
             const menuOpen = this._appMenu && this._appMenu.actor.get_mapped();
-            if (this._hover || menuOpen || this._dragIndex >= 0)
+            if (this._hover || menuOpen || this._dragIndex >= 0
+                    || this._folderStack)
                 return GLib.SOURCE_REMOVE;
             this._hideDock();
             return GLib.SOURCE_REMOVE;
@@ -1548,16 +1807,20 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
     }
 
     /** Click on a pinned folder opens its contents (input.rs on_click
-     * Role::PinnedFolder → open_folder_stack). Windows shows Grid/Fan as a
-     * detached glass window and List as a native menu; this port shows all
-     * three as the same popup list, sorted by the folder's sort (deviation,
-     * §20). Each item opens with the desktop's default handler. An
-     * unlistable folder says "Folder unavailable", an empty one "(empty)"
-     * (folder_menu.rs), both as inert lines. */
+     * Role::PinnedFolder → open_folder_stack). Grid/Fan open the detached
+     * glass FolderStackView (MuelleFolderStack below); List opens the native
+     * popup menu sorted by the folder's sort. Each item opens with the
+     * desktop's default handler. An unlistable folder says "Folder
+     * unavailable", an empty one "(empty)" (folder_menu.rs), both as inert
+     * lines. */
     _openFolderView(index) {
         const app = this._apps[index];
         if (!app || !app.folder)
             return;
+        if (app.view === 'grid' || app.view === 'fan') {
+            this._openFolderStack(index);
+            return;
+        }
         this._closeAppMenu();
         const items = listFolder(app.path);
         const rect = this._current.rects[index] ?? this._restRects[index];
@@ -1591,6 +1854,69 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         menu.open();
         log(`muelle: folder view opened for ${app.path} ` +
             `(${items === null ? 'unavailable' : `${items.length} items`})`);
+    }
+
+    /** The magnified icon's stage-space rect (folders.rs anchor: the panel
+     * opens beside/above the icon it came from). Per-edge mapping mirrors
+     * _updateLabel / _updateGeometry: bottom lays out along x with the floor
+     * at dockHeight - padding; the side docks run along y with the floor at
+     * the screen-edge wall. */
+    _anchorRect(index) {
+        const r = this._current.rects[index] ?? this._restRects[index];
+        const along = this._restOffset + r.x;
+        if (this._position === 'left') {
+            const top = this._stageY + along;
+            const left = this._stageX + this._padding;
+            return {left, top, right: left + r.height, bottom: top + r.width};
+        }
+        if (this._position === 'right') {
+            const top = this._stageY + along;
+            const right = this._stageX + this._dockHeight - this._padding;
+            return {left: right - r.height, top, right, bottom: top + r.width};
+        }
+        const left = this._stageX + along;
+        const bottom = this._stageY + this._dockHeight - this._padding;
+        return {left, top: bottom - r.height, right: left + r.width, bottom};
+    }
+
+    /** folders.rs open_folder_stack: Grid/Fan open the detached glass panel.
+     * Closes any open menu/group view and the previous stack first; the
+     * screen is the dock's monitor, the scale is iconSize/48 (the shell has
+     * no DPI scale of its own — §20), and the dock stays put while it is up
+     * (the _scheduleHide guard holds it). */
+    _openFolderStack(index) {
+        const app = this._apps[index];
+        if (!app || !app.folder)
+            return;
+        this._closeAppMenu();
+        this._closeFolderStack();
+        const monitor = Main.layoutManager.primaryMonitor;
+        const screen = {
+            left: monitor.x, top: monitor.y,
+            right: monitor.x + monitor.width,
+            bottom: monitor.y + monitor.height,
+        };
+        const stack = new MuelleFolderStack({
+            path: app.path,
+            view: app.view,
+            sort: app.sort,
+            edge: this._position,
+            screen,
+            anchor: this._anchorRect(index),
+            scale: Math.max(1.0, this._iconSize / 48.0),
+            icon: this._iconSize,
+            dock: this,
+            onOpenPath: p => this._openPath(p),
+            onClose: () => { this._folderStack = null; },
+        });
+        this._folderStack = stack;
+        log(`muelle: folder stack opened (${app.view}) for ${app.path}`);
+    }
+
+    _closeFolderStack() {
+        if (this._folderStack)
+            this._folderStack._close();
+        this._folderStack = null;
     }
 
     /** Open a path with the desktop's default handler (a folder item click,
@@ -1949,6 +2275,486 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this.set_size(this._vertical ? acrossSize : alongSize,
                       this._vertical ? alongSize : acrossSize);
         this._updateIndicators();
+    }
+});
+
+// --- the folder stack panel (folder_stack_view.rs) --------------------------
+
+// The detached glass panel a Grid/Fan pinned folder opens into: a topmost
+// St.Widget on Main.uiGroup at stage coordinates, laid out by the pure
+// stackLayout() math above. Grid shows a virtualized icon grid with an
+// optional back header (only when navigated into a subfolder) and an "Open"
+// footer; Fan arranges the items on a macOS-style arc above the anchor. Both
+// close on Escape / Back (deeper), an outside click, or an open action.
+var MuelleFolderStack = GObject.registerClass(class MuelleFolderStack
+extends St.Widget {
+    _init(opts) {
+        // reactive so cells/rows get CSS :hover; the press itself is handled
+        // by a global stage listener (one place decides panel vs dock vs
+        // outside), so the panel never consumes a click from the dock.
+        super._init({ reactive: true, style_class: 'muelle-stack' });
+        this._opts = opts;
+        this._path = opts.path;
+        this._view = opts.view;
+        this._sort = opts.sort;
+        this._edge = opts.edge;
+        this._screen = opts.screen;
+        this._anchor = opts.anchor;
+        this._scale = opts.scale;
+        this._icon = opts.icon;
+        this._onClose = opts.onClose;
+        this._onOpenPath = opts.onOpenPath;
+        this._navStack = [opts.path];
+        this._scrollY = 0;
+        this._cells = [];
+        this._fanItems = [];
+        this._layout = null;
+        this._closed = false;
+        this._timeline = null;
+        this._timelineId = 0;
+
+        this._loadCurrent();
+        Main.uiGroup.add_child(this);
+        this._connectGlobal();
+        this.connect('scroll-event', this._onScroll.bind(this));
+        this._rebuild();
+        this._playOpen();
+    }
+
+    /** folder.rs list_stack + sort_stack, truncated at MAX_STACK_ITEMS. */
+    _loadCurrent() {
+        const listed = listFolder(this._path, true);
+        this._items = listed === null
+            ? [] : sortFolderItems(listed, this._sort).slice(0, STACK_MAX_ITEMS);
+        this._unavailable = listed === null;
+        return this._items.length;
+    }
+
+    _currentPath() {
+        return this._navStack[this._navStack.length - 1];
+    }
+
+    _hasHeader() {
+        return this._navStack.length > 1;
+    }
+
+    _place() {
+        return {
+            edge: this._edge,
+            screen: this._screen,
+            anchor: this._anchor,
+            scale: this._scale,
+            icon: this._icon,
+        };
+    }
+
+    // --- build -------------------------------------------------------------
+
+    _rebuild() {
+        this._stopTimeline();
+        for (const c of this._cells)
+            c.actor.destroy();
+        this._cells = [];
+        for (const f of this._fanItems) {
+            f.icon.destroy();
+            if (f.label)
+                f.label.destroy();
+        }
+        this._fanItems = [];
+        // header/footer/scrollbar are plain children too; destroy them by
+        // clearing every child that is not a cell/fan actor.
+        this._clearDecor();
+
+        const count = this._items.length;
+        const hasHeader = this._hasHeader();
+        const layout = stackLayout(this._place(), this._view, count, hasHeader);
+        this._layout = layout;
+        this.set_position(Math.round(layout.bounds.left),
+                          Math.round(layout.bounds.top));
+        this.set_size(Math.round(layout.bounds.right - layout.bounds.left),
+                      Math.round(layout.bounds.bottom - layout.bounds.top));
+        this.opacity = 255; // _playOpen ramps it from 0
+
+        if (layout.mode === 'fan')
+            this._buildFan(layout);
+        else
+            this._buildGrid(layout, count, hasHeader);
+        this.show();
+    }
+
+    /** Remove the header/footer/scrollbar decor without touching cells. */
+    _clearDecor() {
+        if (this._decor) {
+            for (const d of this._decor)
+                d.destroy();
+        }
+        this._decor = [];
+    }
+
+    _buildGrid(layout, count, hasHeader) {
+        const s = this._scale;
+        if (hasHeader && layout.headerRect) {
+            const hr = layout.headerRect;
+            const bar = new St.Widget({style_class: 'muelle-stack-header'});
+            bar.set_size(hr.right - hr.left, hr.bottom - hr.top);
+            bar.set_position(hr.left, hr.top);
+            const back = new St.Label({
+                style_class: 'muelle-stack-back',
+                text: '‹ ' + folderBasename(this._navStack[this._navStack.length - 2]),
+            });
+            back.set_position(Math.round(8 * s), Math.round(6 * s));
+            bar.add_child(back);
+            const title = new St.Label({
+                style_class: 'muelle-stack-title',
+                text: shortenLabel(folderBasename(this._currentPath()),
+                                   FOLDER_NAME_CHARS),
+            });
+            title.set_position(Math.round(hr.left + 40 * s),
+                               Math.round(6 * s));
+            bar.add_child(title);
+            this.add_child(bar);
+            this._decor.push(bar);
+        }
+        this._buildCells(layout, count);
+        // Footer: "Open" opens the current folder (folder_stack_view footer).
+        const fr = layout.footerRect;
+        const footer = new St.Label({
+            style_class: 'muelle-stack-footer',
+            text: this._unavailable ? 'Folder unavailable'
+                : count === 0 ? '(empty)' : 'Open',
+        });
+        footer.set_position(Math.round(fr.left + 12 * s),
+                            Math.round(fr.top + 8 * s));
+        this.add_child(footer);
+        this._decor.push(footer);
+        if (layout.maxScroll > 0)
+            this._buildScrollbar(layout);
+    }
+
+    _buildCells(layout, count) {
+        const s = this._scale;
+        const strideX = layout.cellW + layout.gap;
+        const strideY = layout.cellH + layout.gap;
+        let [first, last] = stackVisibleRowRange(this._scrollY,
+            layout.viewportHeight, layout.pad, layout.cellH, layout.gap,
+            layout.totalRows);
+        first = Math.max(0, first - 1);
+        last = Math.min(layout.totalRows - 1, last + 1);
+        const vTop = layout.viewportTop;
+        const vBot = layout.viewportTop + layout.viewportHeight;
+        for (let r = first; r <= last; r++) {
+            for (let c = 0; c < layout.cols; c++) {
+                const index = r * layout.cols + c;
+                if (index >= count)
+                    continue;
+                const x = layout.pad + c * strideX;
+                const y = vTop + layout.pad + r * strideY - this._scrollY;
+                if (y + layout.cellH < vTop || y > vBot)
+                    continue; // outside the viewport (buffer overshoot)
+                const item = this._items[index];
+                const cell = new St.Widget({
+                    style_class: 'muelle-stack-cell', reactive: true,
+                });
+                cell.set_size(layout.cellW, layout.cellH);
+                cell.set_position(Math.round(x), Math.round(y));
+                const iconSize = Math.round(this._icon);
+                const icon = new St.Icon({
+                    gicon: item.icon, icon_size: iconSize,
+                });
+                icon.set_position(Math.round((layout.cellW - iconSize) / 2),
+                                  Math.round(STACK_ICON_TOP * s));
+                cell.add_child(icon);
+                const label = new St.Label({
+                    style_class: 'muelle-stack-cell-label',
+                    text: shortenLabel(item.name, FOLDER_NAME_CHARS),
+                });
+                label.set_position(0, Math.round(
+                    STACK_ICON_TOP * s + iconSize + STACK_LABEL_GAP * s));
+                label.set_width(layout.cellW);
+                cell.add_child(label);
+                this.add_child(cell);
+                this._cells.push({actor: cell, index});
+            }
+        }
+    }
+
+    _buildScrollbar(layout) {
+        const thumbH = stackScrollbarThumbHeight(layout.viewportHeight,
+            layout.contentHeight, 24 * this._scale);
+        const trackH = layout.viewportHeight;
+        const travel = trackH - thumbH;
+        const thumbY = layout.viewportTop
+            + (this._scrollY / layout.maxScroll) * travel;
+        const thumb = new St.Widget({style_class: 'muelle-stack-thumb'});
+        thumb._isThumb = true;
+        thumb.set_size(STACK_SCROLLBAR_WIDTH * this._scale,
+                       Math.round(thumbH));
+        thumb.set_position(
+            Math.round(layout.bounds.right - layout.bounds.left
+                       - STACK_SCROLLBAR_WIDTH * this._scale
+                       - STACK_SCROLLBAR_MARGIN * this._scale),
+            Math.round(thumbY));
+        this.add_child(thumb);
+        this._decor.push(thumb);
+    }
+
+    _buildFan(layout) {
+        const s = this._scale;
+        const iconSize = Math.round(this._icon);
+        const labelW = Math.round(FAN_LABEL_MAX * s);
+        const labelGap = Math.round(FAN_LABEL_GAP * s);
+        for (let i = 0; i < this._items.length; i++) {
+            const rect = layout.icons[i];
+            const item = this._items[i];
+            const icon = new St.Icon({
+                gicon: item.icon, icon_size: iconSize,
+                style_class: 'muelle-fan-icon',
+            });
+            icon.set_position(rect.left, rect.top);
+            this.add_child(icon);
+            const label = new St.Label({
+                style_class: 'muelle-stack-cell-label muelle-fan-label',
+                text: shortenLabel(item.name, FOLDER_NAME_CHARS),
+            });
+            label.set_width(labelW);
+            label.set_position(rect.left - labelGap - labelW,
+                               rect.top + Math.round((iconSize - 16) / 2));
+            this.add_child(label);
+            this._fanItems.push({
+                icon, label, index: i,
+                targetX: rect.left, targetY: rect.top,
+                labelX: rect.left - labelGap - labelW,
+                labelY: rect.top + Math.round((iconSize - 16) / 2),
+            });
+        }
+    }
+
+    // --- open animation (OPEN_SECONDS 0.20 ease-out-cubic) ------------------
+
+    _playOpen() {
+        const easeOut = t => 1 - Math.pow(1 - t, 3);
+        if (this._layout.mode === 'grid') {
+            this.opacity = 0;
+            this._timeline = new Clutter.Timeline({duration: STACK_OPEN_MS});
+            this._timeline.actor = this; // a timeline without an actor cannot start
+            this._timelineId = this._timeline.connect('new-frame', () => {
+                const t = Math.min(this._timeline.get_progress(), 1.0);
+                this.opacity = Math.round(255 * easeOut(t));
+                if (t >= 1.0)
+                    this._stopTimeline();
+            });
+            this._timeline.start();
+            return;
+        }
+        // Fan: each icon flies from the anchor to its arc slot, staggered.
+        const dur = STACK_OPEN_MS
+            + Math.max(0, this._fanItems.length - 1) * STACK_STAGGER_MS;
+        const anchorX = this._anchor.left - this._layout.bounds.left;
+        const anchorY = this._anchor.top - this._layout.bounds.top;
+        for (const f of this._fanItems) {
+            f.icon.set_position(anchorX, anchorY);
+            f.icon.opacity = 0;
+            f.label.set_position(anchorX, anchorY);
+            f.label.opacity = 0;
+        }
+        this._timeline = new Clutter.Timeline({duration: dur});
+        this._timeline.actor = this;
+        this._timelineId = this._timeline.connect('new-frame', () => {
+            const elapsed = this._timeline.get_progress() * dur;
+            for (const f of this._fanItems) {
+                const p = Math.min(Math.max(
+                    (elapsed - f.index * STACK_STAGGER_MS) / STACK_OPEN_MS,
+                    0), 1);
+                const e = easeOut(p);
+                f.icon.set_position(anchorX + (f.targetX - anchorX) * e,
+                                    anchorY + (f.targetY - anchorY) * e);
+                f.icon.opacity = Math.round(255 * e);
+                f.label.set_position(anchorX + (f.labelX - anchorX) * e,
+                                     anchorY + (f.labelY - anchorY) * e);
+                f.label.opacity = Math.round(255 * e);
+            }
+            if (this._timeline.get_progress() >= 1.0)
+                this._stopTimeline();
+        });
+        this._timeline.start();
+    }
+
+    _stopTimeline() {
+        if (!this._timeline)
+            return;
+        this._timeline.disconnect(this._timelineId);
+        this._timeline.stop();
+        this._timeline = null;
+        this._timelineId = 0;
+    }
+
+    // --- interaction ---------------------------------------------------------
+
+    _connectGlobal() {
+        this._pressId = global.stage.connect('button-press-event',
+            this._onGlobalPress.bind(this));
+        this._keyId = global.stage.connect('key-press-event',
+            this._onGlobalKey.bind(this));
+    }
+
+    _disconnectGlobal() {
+        if (this._pressId !== undefined) {
+            global.stage.disconnect(this._pressId);
+            this._pressId = undefined;
+        }
+        if (this._keyId !== undefined) {
+            global.stage.disconnect(this._keyId);
+            this._keyId = undefined;
+        }
+    }
+
+    /** One listener decides: a click inside the panel is hit-tested and
+     * dispatched; inside the dock or the anchor icon it is left alone;
+     * anywhere else closes the stack (folder_stack_view dismiss). */
+    _onGlobalPress(actor, event) {
+        if (this._closed || !this._layout)
+            return false;
+        const [x, y] = global.get_pointer();
+        const b = this._layout.bounds;
+        if (stackContains(b, x, y)) {
+            if (event.get_button() === 1)
+                this._handlePanelClick(x - b.left, y - b.top);
+            return Clutter.EVENT_STOP;
+        }
+        const dock = this._opts.dock;
+        if (dock && stackContains({
+                left: dock._stageX, top: dock._stageY,
+                right: dock._stageX + dock.get_width(),
+                bottom: dock._stageY + dock.get_height(),
+            }, x, y))
+            return false;
+        if (stackContains(this._anchor, x, y))
+            return false;
+        this._close();
+        return false;
+    }
+
+    _handlePanelClick(rx, ry) {
+        if (this._layout.mode === 'fan') {
+            for (const f of this._fanItems) {
+                if (stackContains(this._layout.icons[f.index], rx, ry)) {
+                    this._activateItem(this._items[f.index]);
+                    return;
+                }
+            }
+            return;
+        }
+        const hit = stackHitGrid(this._layout, this._items.length,
+                                 this._scrollY, rx, ry);
+        if (!hit)
+            return;
+        if (hit.target === 'back') {
+            this._navigateBack();
+        } else if (hit.target === 'footer') {
+            this._openCurrent();
+        } else if (hit.target === 'item') {
+            this._activateItem(this._items[hit.index]);
+        }
+    }
+
+    _activateItem(item) {
+        if (!item)
+            return;
+        if (item.isDir)
+            this._navigateTo(item.path); // push nav; stay open
+        else {
+            this._onOpenPath(item.path); // Open + close (folder_stack_view)
+            this._close();
+        }
+    }
+
+    _openCurrent() {
+        this._onOpenPath(this._currentPath());
+        this._close();
+    }
+
+    _navigateTo(path) {
+        this._navStack.push(path);
+        this._path = path;
+        this._scrollY = 0;
+        this._loadCurrent();
+        this._rebuild();
+    }
+
+    _navigateBack() {
+        if (this._navStack.length <= 1)
+            return;
+        this._navStack.pop();
+        this._path = this._currentPath();
+        this._scrollY = 0;
+        this._loadCurrent();
+        this._rebuild();
+    }
+
+    _onScroll(actor, event) {
+        if (this._closed || !this._layout
+                || this._layout.mode !== 'grid'
+                || this._layout.maxScroll <= 0)
+            return Clutter.EVENT_STOP;
+        const d = event.get_scroll_direction();
+        const direction = d === Clutter.ScrollDirection.DOWN ? 1
+            : d === Clutter.ScrollDirection.UP ? -1 : 0;
+        if (direction === 0)
+            return Clutter.EVENT_STOP;
+        const step = STACK_WHEEL_STEP * this._scale;
+        this._scrollY = stackClampScroll(
+            this._scrollY + direction * step, this._layout.maxScroll);
+        // Re-materialize only the cells (header/footer/scrollbar unchanged).
+        for (const c of this._cells)
+            c.actor.destroy();
+        this._cells = [];
+        this._buildCells(this._layout, this._items.length);
+        this._updateScrollbar();
+        return Clutter.EVENT_STOP;
+    }
+
+    _updateScrollbar() {
+        if (this._decor) {
+            for (const d of this._decor) {
+                if (d._isThumb) {
+                    d.destroy();
+                    this._decor = this._decor.filter(x => x !== d);
+                }
+            }
+        }
+        if (this._layout.maxScroll > 0)
+            this._buildScrollbar(this._layout);
+    }
+
+    _onGlobalKey(actor, event) {
+        if (this._closed)
+            return false;
+        const sym = event.get_key_symbol();
+        if (sym === Clutter.KEY_Escape) {
+            this._close();
+            return Clutter.EVENT_STOP;
+        }
+        if (sym === Clutter.KEY_BackSpace && this._navStack.length > 1) {
+            this._navigateBack();
+            return Clutter.EVENT_STOP;
+        }
+        return false;
+    }
+
+    // --- teardown ------------------------------------------------------------
+
+    _close() {
+        if (this._closed)
+            return;
+        this._closed = true;
+        this._stopTimeline();
+        this._disconnectGlobal();
+        const parent = this.get_parent();
+        if (parent)
+            parent.remove_child(this);
+        this.destroy();
+        if (this._onClose)
+            this._onClose();
     }
 });
 
@@ -2401,6 +3207,8 @@ export default class MuelleExtension extends Extension {
     _reposition() {
         if (!this._dock)
             return;
+        // The monitor moved; an open stack's anchor is stale, so close it.
+        this._dock._closeFolderStack();
         // Re-add so mutter recomputes the strut for the new position.
         Main.layoutManager.removeChrome(this._dock);
         this._placeDock(Main.layoutManager.primaryMonitor);
