@@ -1272,6 +1272,16 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   Verified in the nested shell with a seeded grid+fan config: `using 4 dock
   entries`, grid opens → navigate into a subfolder → back → close, fan opens →
   close, zero JS errors.
+- Fix: prefs.js imports `ExtensionPreferences` from
+  `resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js` (the
+  capitalised GNOME 45+ extension-API bundle), not the shell's own
+  `org/gnome/shell/…` namespace. Settings are loaded by the
+  `org.gnome.Shell.Extensions` service *outside* the shell process, which
+  only registers that bundle — the lowercase path failed with "resource does
+  not exist" on the first settings open (extension.js is fine: it runs inside
+  the shell). Note: GJS caches failed imports per process — after fixing, the
+  stale service had to be killed before `gnome-extensions prefs` re-imported;
+  then the window opened with all three pages, zero journal errors.
 - Live-verified without disturbing the running session: `gnome-shell --nested
   --no-x11` under `dbus-run-session` (private bus; dconf still serves the
   user's `enabled-extensions`) loads it and logs `seeded 9 pins from installed

@@ -9,7 +9,14 @@
 // SEED_CANDIDATES/SEED_LIMIT mirror app_config seeding, so the pin list
 // shown on a first run matches what the dock actually displays.
 
-import {ExtensionPreferences} from 'resource:///org/gnome/shell/extensions/extension.js';
+// GNOME 45+ serves the extension API from the org.gnome.Shell.Extensions
+// bundle. The prefs loader (ExtensionPrefsDialog, run by the extensions
+// service outside the shell process) only registers that bundle, so the
+// shell's own resource:///org/gnome/shell/… namespace is NOT importable
+// from prefs.js — importing ExtensionPreferences from it fails with
+// "resource does not exist". (extension.js runs inside the shell, where
+// the lowercase namespace is fine; prefs.js runs outside.)
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
 import Adw from 'gi://Adw';
 import Gio from 'gi://Gio';
