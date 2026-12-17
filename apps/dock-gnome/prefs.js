@@ -125,6 +125,8 @@ const DEFAULTS = {
     // muelle-config auto_hide defaults to false; DockAutoHideSpeed::default()
     // = Fast.
     autoHide: false, autoHideSpeed: 'fast',
+    // muelle-config show_trash / separate_pinned both default to true.
+    showTrash: true, separatePinned: true,
 };
 const DENSITIES = ['compact', 'normal', 'spacious'];
 const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
@@ -188,6 +190,10 @@ function loadConfig() {
             ? raw.autoHide : DEFAULTS.autoHide,
         autoHideSpeed: SPEEDS.includes(raw.autoHideSpeed)
             ? raw.autoHideSpeed : DEFAULTS.autoHideSpeed,
+        showTrash: typeof raw.showTrash === 'boolean'
+            ? raw.showTrash : DEFAULTS.showTrash,
+        separatePinned: typeof raw.separatePinned === 'boolean'
+            ? raw.separatePinned : DEFAULTS.separatePinned,
     };
 }
 
@@ -346,6 +352,35 @@ export default class MuellePreferences extends ExtensionPreferences {
         });
         autoHide.add(speedRow);
         general.add(autoHide);
+
+        // Content toggles mirroring muelle-config show_trash / separate_pinned.
+        const content = new Adw.PreferencesGroup({
+            title: 'Content',
+            description: 'What sits on the strip besides the pinned apps.',
+        });
+        const trashRow = new Adw.SwitchRow({
+            title: 'Show Trash',
+            subtitle: 'A trash entry at the end of the dock; right-click '
+                + 'opens or empties it.',
+        });
+        trashRow.set_active(cfg.showTrash);
+        trashRow.connect('notify::active', () => {
+            cfg.showTrash = trashRow.get_active();
+            save();
+        });
+        content.add(trashRow);
+        const separateRow = new Adw.SwitchRow({
+            title: 'Separate pinned from running',
+            subtitle: 'A divider between pinned apps and running apps that '
+                + 'are not pinned.',
+        });
+        separateRow.set_active(cfg.separatePinned);
+        separateRow.connect('notify::active', () => {
+            cfg.separatePinned = separateRow.get_active();
+            save();
+        });
+        content.add(separateRow);
+        general.add(content);
 
         const sizing = new Adw.PreferencesGroup({
             title: 'Size and spacing',

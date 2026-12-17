@@ -28,6 +28,7 @@ import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -36,6 +37,11 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 // Namespace import, like every system extension: the call sites use
 // PopupMenu.PopupMenu / .PopupMenuItem / .PopupSeparatorMenuItem.
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+// The trash-empty confirmation (SHEmptyRecycleBinW's native dialog stands in).
+// GNOME 46's ModalDialog takes {label, action, default} button infos and a
+// MessageDialogContent body — no ButtonFlags enum (gresource probe, §20).
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 
 // --- model constants: apps/dock-linux/src/{app_config,scene}.rs -----------
 
@@ -184,6 +190,16 @@ const SEPARATOR_PREFIX = 'muelle:separator:';
 const SEPARATOR_WIDTH = 1.0;
 const SEPARATOR_MARGIN = 7.0;
 
+// Trash (rendering.rs current_entries: Role::Trash, config show_trash
+// defaults to true): the freedesktop trash as the dock's last fixed item.
+// Windows opens the shell Recycle Bin and empties it through
+// SHEmptyRecycleBinW's native confirmation; the port opens trash:/// and
+// empties ~/.local/share/Trash behind a ModalDialog confirmation (§20).
+const TRASH_ID = 'muelle:trash';
+const TRASH_URI = 'trash:///';
+const TRASH_FILES_DIR = `${GLib.get_home_dir()}/.local/share/Trash/files`;
+const TRASH_INFO_DIR = `${GLib.get_home_dir()}/.local/share/Trash/info`;
+
 function isSeparatorId(id) {
     return typeof id === 'string' && id.startsWith(SEPARATOR_PREFIX);
 }
@@ -200,6 +216,74 @@ function tidySeparators(ids) {
         previous = separator;
     }
     return out;
+}
+
+/** recycle_bin::has_items: the freedesktop trash is non-empty while its
+ * files directory holds anything (the info directory mirrors it). */
+function trashHasItems() {
+    try {
+        const dir = Gio.File.new_for_path(TRASH_FILES_DIR);
+        if (!dir.query_exists(null))
+            return false;
+        const children = dir.enumerate_children('standard::name',
+            Gio.FileQueryInfoFlags.NONE, null);
+        try {
+            return children.next_file(null) !== null;
+        } finally {
+            children.close(null);
+        }
+    } catch (e) {
+        return false;
+    }
+}
+
+/** SHEmptyRecycleBinW (no flags — the caller confirms first): delete every
+ * file and info entry; a directory entry goes with delete_folder. */
+function emptyTrash() {
+    let removed = 0;
+    for (const base of [TRASH_FILES_DIR, TRASH_INFO_DIR]) {
+        let dir;
+        try {
+            dir = Gio.File.new_for_path(base);
+            if (!dir.query_exists(null))
+                continue;
+        } catch (e) {
+            continue;
+        }
+        const children = dir.enumerate_children('standard::name,standard::type',
+            Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = children.next_file(null)) !== null) {
+            const child = dir.get_child(info.get_name());
+            try {
+                if (info.get_file_type() === Gio.FileType.DIRECTORY)
+                    child.delete_folder(null);
+                else
+                    child.delete(null);
+                removed++;
+            } catch (e) {
+                logError(e, `muelle: could not remove trash item ${info.get_name()}`);
+            }
+        }
+        children.close(null);
+    }
+    return removed;
+}
+
+/** rendering.rs Role::Trash: the dock's last fixed entry. */
+function makeTrashEntry() {
+    return {
+        id: TRASH_ID,
+        name: 'Trash',
+        gicon: null, appInfo: null, shellApp: null,
+        trash: true,
+    };
+}
+
+/** rendering.rs: trash trails every section when show_trash is on. */
+function withTrash(entries, cfg) {
+    return cfg && cfg.showTrash !== false ? [...entries, makeTrashEntry()]
+                                          : entries;
 }
 
 // User groups (roster.rs GROUP_PREFIX): a group id stands in the pin list
@@ -949,6 +1033,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
 
         this._glass = new St.Bin({style_class: 'muelle-glass'});
         this.add_child(this._glass);
+        // recycle_bin::has_items drives the user-trash-full icon; _syncRunning
+        // keeps it fresh (1s poll) and _confirmEmptyTrash resets it.
+        this._trashFull = trashHasItems();
         this._iconActors = apps.map(app => {
             if (app.separator) {
                 // User separator: a thin line in the icon band, drawn like
@@ -1027,10 +1114,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 return tile;
             }
             // A pinned folder has no app gicon (Gio.File.get_icon is gone from
-            // GLib); the themed 'folder' icon stands in (Adwaita places).
+            // GLib); the themed 'folder' icon stands in (Adwaita places). The
+            // trash entry carries no gicon either: user-trash(-full) themed.
             const icon = app.folder
                 ? new St.Icon({icon_name: 'folder', icon_size: this._iconSize})
-                : new St.Icon({gicon: app.gicon, icon_size: this._iconSize});
+                : app.trash
+                    ? new St.Icon({icon_name: this._trashFull ? 'user-trash-full'
+                                                              : 'user-trash',
+                                   icon_size: this._iconSize})
+                    : new St.Icon({gicon: app.gicon, icon_size: this._iconSize});
             // Scale anchored at the screen-edge side so magnified icons grow
             // inward from the strip floor (draw.rs bottom alignment; for the
             // side docks the floor is the screen-edge side wall). The pivot
@@ -1061,8 +1153,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._showLabels = cfg.showLabels !== false;
         this._running = apps.map(() => false);
         this._dotActors = apps.map(app => {
-            if (app.separator)
-                return null; // separators are never running
+            if (app.separator || app.trash)
+                return null; // separators and the trash are never running
             const dot = new St.Widget({style_class: 'muelle-dot'});
             dot.set_size(DOT_SIZE, DOT_SIZE);
             dot.hide();
@@ -1095,6 +1187,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._dragRemoving = false;
         this._dragMerge = null; // entry id the drag hovers for a group merge
         this._notifyPins = null; // set by the extension; avoids a rebuild
+        this._onSuppress = null; // drag/menu unpin of a running app
+        this._onPin = null; // "Keep in Dock" on a running extra
+        this._onExtraReorder = null; // extras' new display order after a drag
         this._folderStack = null; // the open Grid/Fan folder panel, if any
 
         this.connect('enter-event', this._onEnter.bind(this));
@@ -1170,9 +1265,11 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 || Math.abs(stageY - this._press.y) > DRAG_THRESHOLD) {
                 const index = this._apps.findIndex(a => a.id === this._press.id);
                 this._press = null;
-                // is_draggable is App | Group | Separator — a folder is never
-                // dragged, so the gesture is inert (no reorder, no unpin).
-                if (index >= 0 && !this._apps[index].folder)
+                // is_draggable is App | Group | Separator — a folder and the
+                // trash entry are never dragged, so the gesture is inert
+                // (no reorder, no unpin).
+                if (index >= 0 && !this._apps[index].folder
+                    && !this._apps[index].trash)
                     this._startDrag(index);
             }
         }
@@ -1318,7 +1415,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const dragApp = this._apps[this._dragIndex];
         // drag.rs: removing = pinned && above && !group && !from_group — a
         // group tile never leaves the dock this way (it is ungrouped from
-        // its menu).
+        // its menu). Running extras join the removable set: the user asked
+        // for macOS behaviour, drag-away removes them from the dock (§20).
         this._dragRemoving = !!dragApp && !dragApp.group
             && this._outsideDistance(stageX, stageY)
                > REMOVE_DISTANCE * this._iconSize;
@@ -1330,7 +1428,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // middle band of another pinned app or group — the pointer inside
         // the icon band across the strip and not far beyond the screen edge
         // — the dragged app joins it on release instead of reordering.
-        if (dragApp && !dragApp.group && !dragApp.separator) {
+        if (dragApp && !dragApp.group && !dragApp.separator && !dragApp.extra) {
             const across = this._acrossFromEdge(stageX, stageY);
             const rise = this._iconSize * (this._maxScale - 1.0);
             if (across >= -rise) {
@@ -1340,8 +1438,11 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                         continue;
                     const other = this._apps[i];
                     // drag.rs merges into App | Group only — never a separator
-                    // or a pinned folder.
-                    if (other.separator || other.folder)
+                    // or a pinned folder. Running extras are not merge
+                    // targets either (the merge target must be pinned,
+                    // drag.rs), and the trash never merges.
+                    if (other.separator || other.folder || other.extra
+                        || other.trash)
                         continue;
                     const r = rects[i];
                     const band = r.width * MERGE_SIDE;
@@ -1397,11 +1498,13 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._dragRemoving = false;
         this._dragMerge = null;
         if (removing && app) {
-            // Unpin like the context menu: the config poll rebuilds.
-            this._removePin(app.id);
+            // Unpin like the context menu (and drop running extras from the
+            // strip right away — macOS behaviour, _unpinNow): the config poll
+            // rebuilds.
+            this._unpinNow(app.id);
             return;
         }
-        if (merge && app && !app.group && !app.separator) {
+        if (merge && app && !app.group && !app.separator && !app.extra) {
             // drag.rs on_release: the dragged app joins the merge target —
             // into it when it is a group, else a new group taking the
             // target's place. The pins and groups both changed, so there is
@@ -1420,12 +1523,18 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         // drag may have left two separators side by side: tidy like the Rust
         // on_release does. When tidying drops one, the dock list no longer
         // matches the config, so skip the in-place stamp and let the poll
-        // rebuild instead. Folders live in `pinnedFolders`, not `pins`, so
-        // they are left out of the persisted order (and of the stamp compare).
-        const ids = tidySeparators(this._apps.filter(a => !a.folder).map(a => a.id));
+        // rebuild instead. Only the pinned layout persists: folders live in
+        // `pinnedFolders`, running extras are runtime-only (roster.rs extra;
+        // save_settings writes pinned/recent only) and the auto divider and
+        // trash are not content — all four are left out of the persisted
+        // order (and of the stamp compare). A dragged extra's new position
+        // rides along in-memory through _onExtraReorder.
+        const pinnedView = a => !a.folder && !a.extra && !a.auto && !a.trash;
+        const ids = tidySeparators(this._apps.filter(pinnedView).map(a => a.id));
         const cfg = loadConfig();
         writeConfig({...cfg, pins: ids});
-        const current = this._apps.filter(a => !a.folder).map(a => a.id);
+        this._onExtraReorder?.(this._apps.filter(a => a.extra).map(a => a.id));
+        const current = this._apps.filter(pinnedView).map(a => a.id);
         if (this._notifyPins && ids.length === current.length
             && ids.every((id, i) => id === current[i]))
             this._notifyPins(pinStamp(this._apps));
@@ -1444,6 +1553,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return;
         if (app.separator)
             return; // input.rs on_click: Role::Separator does nothing
+        if (app.trash) {
+            // menus.rs Role::Trash "Open": the freedesktop trash as a Nautilus
+            // window (Windows opens the shell Recycle Bin explorer view).
+            this._openUri(TRASH_URI);
+            return;
+        }
         if (app.group) {
             this._openGroupView(index);
             return;
@@ -1692,7 +1807,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         for (let i = 0; i < this._apps.length; i++) {
             const app = this._apps[i];
             let running = false;
-            if (!app.folder) {
+            if (!app.folder && !app.trash) {
                 try {
                     // roster.apps(): a group is running when any member is.
                     running = app.group
@@ -1716,6 +1831,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const app = this._apps[index];
         if (!app)
             return;
+        if (app.auto)
+            return; // the running-zone divider is not user content
         this._closeAppMenu();
         const rect = this._current.rects[index] ?? this._restRects[index];
         const center = this._restOffset + rect.x + rect.width / 2.0;
@@ -1811,6 +1928,24 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 this._unpinFolder(app.path);
             });
             menu.addMenuItem(remove);
+        } else if (app.trash) {
+            // menus.rs Role::Trash: Open / sep / Empty Bin (enabled while the
+            // bin has items). Windows confirms through SHEmptyRecycleBinW's
+            // native dialog; the port confirms with a ModalDialog (§20).
+            const open = new PopupMenu.PopupMenuItem('Open');
+            open.connect('activate', () => {
+                this._closeAppMenu();
+                this._openUri(TRASH_URI);
+            });
+            menu.addMenuItem(open);
+            menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            const empty = new PopupMenu.PopupMenuItem('Empty Trash');
+            empty.set_sensitive(this._trashFull === true);
+            empty.connect('activate', () => {
+                this._closeAppMenu();
+                this._confirmEmptyTrash();
+            });
+            menu.addMenuItem(empty);
         } else {
             const header = new PopupMenu.PopupMenuItem(app.name,
                                                        {reactive: false, hover: false});
@@ -1832,12 +1967,21 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 });
                 menu.addMenuItem(separator);
             }
-            const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
-            remove.connect('activate', () => {
-                this._removePin(app.id);
+            // menus.rs CMD_TOGGLE_PIN ("Keep in Dock", checked = pinned):
+            // this build's PopupMenuItem has no check-mark API, so the state
+            // rides in the label as "✓ " (folder sorts do the same, §20).
+            // Unpinning a running app removes it from the dock right away —
+            // macOS behaviour; Windows keeps it until the app closes (§20).
+            const keep = new PopupMenu.PopupMenuItem(
+                app.extra ? 'Keep in Dock' : '✓ Keep in Dock');
+            keep.connect('activate', () => {
                 this._closeAppMenu();
+                if (app.extra)
+                    this._pinApp(app.id);
+                else
+                    this._unpinNow(app.id);
             });
-            menu.addMenuItem(remove);
+            menu.addMenuItem(keep);
         }
         this._appMenu = menu;
         menu.open();
@@ -2001,6 +2145,16 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         }
     }
 
+    /** Like _openPath, for a URI that is not derived from a filesystem path:
+     * trash:/// is a virtual location and new_for_path would mangle it. */
+    _openUri(uri) {
+        try {
+            Gio.AppInfo.launch_default_for_uri(uri, null);
+        } catch (e) {
+            logError(e, `muelle: could not open ${uri}`);
+        }
+    }
+
     _closeAppMenu() {
         if (!this._appMenu)
             return;
@@ -2027,9 +2181,15 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
      * roster.unpin also tidies separators (a removal can leave two in a row). */
     _removePin(id) {
         const cfg = loadConfig();
+        // pins null = first-run seed: persist what the seed put on the strip,
+        // minus removed ids. The displayed list stands in, filtered to the
+        // pinned layout — extras, the running-zone divider, trash and folders
+        // live outside cfg.pins and must never materialize into it.
         const effective = Array.isArray(cfg.pins) && cfg.pins.length > 0
             ? cfg.pins
-            : this._apps.map(a => a.id);
+            : this._apps
+                .filter(a => !a.folder && !a.extra && !a.auto && !a.trash)
+                .map(a => a.id);
         const pins = tidySeparators(effective.filter(p => p !== id));
         // roster.unpin on a group id deletes the group with it — keeping
         // the group would let the with_groups repair re-pin its members.
@@ -2038,6 +2198,75 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             : cfg.groups;
         writeConfig({...cfg, pins, groups});
         log(`muelle: removed pin ${id}; ${pins.length} left`);
+    }
+
+    /** menus.rs CMD_TOGGLE_PIN (pin side) / drag into the pinned zone: append
+     * to the persisted pins; _onPin lifts any suppression and drops the app
+     * from the runtime extras so the poll rebuilds it as pinned. */
+    _pinApp(id) {
+        const cfg = loadConfig();
+        const pins = Array.isArray(cfg.pins) && cfg.pins.length > 0
+            ? cfg.pins
+            : this._apps
+                .filter(a => !a.folder && !a.extra && !a.auto && !a.trash)
+                .map(a => a.id);
+        if (pins.includes(id))
+            return; // already pinned
+        pins.push(id);
+        writeConfig({...cfg, pins: tidySeparators(pins)});
+        this._onPin?.(id);
+        log(`muelle: pinned ${id}; ${pins.length} pins`);
+    }
+
+    /** The unpin side of CMD_TOGGLE_PIN and the drag-away release. Windows
+     * keeps a running app on the dock until it closes (roster.unpin →
+     * extra.insert(0)); the user asked for macOS behaviour instead — dragging
+     * away or unpinning removes it from the dock immediately, and _onSuppress
+     * keeps _syncRunning from re-adding it while its windows are open
+     * (deviation, plan-linux.md §20). */
+    _unpinNow(id) {
+        const entry = this._apps.find(a => a.id === id);
+        if (!entry)
+            return;
+        const index = this._apps.indexOf(entry);
+        if (!entry.extra)
+            this._removePin(id);
+        if (this._running[index])
+            this._onSuppress?.(id);
+    }
+
+    /** SHEmptyRecycleBinW's confirmation dialog (that native dialog only
+     * skips its own confirm with SHERM_NOCONFIRM): ModalDialog, Cancel /
+     * Empty. */
+    _confirmEmptyTrash() {
+        const dialog = new ModalDialog.ModalDialog();
+        const content = new Dialog.MessageDialogContent();
+        content.title = 'Empty Trash?';
+        content.description = 'This permanently removes everything in the '
+            + 'trash.';
+        dialog.contentLayout.add_child(content);
+        dialog.addButton({label: 'Cancel', action: () => dialog.close()});
+        dialog.addButton({
+            label: 'Empty',
+            default: true,
+            action: () => {
+                const removed = emptyTrash();
+                log(`muelle: emptied trash (${removed} item(s))`);
+                this._trashFull = false;
+                this._refreshTrashIcon();
+                dialog.close();
+            },
+        });
+        dialog.open();
+    }
+
+    /** user-trash <-> user-trash-full on the trash icon (_trashFull state). */
+    _refreshTrashIcon() {
+        const index = this._apps.findIndex(a => a.trash);
+        if (index < 0 || !this._iconActors[index])
+            return;
+        this._iconActors[index].set_icon_name(
+            this._trashFull ? 'user-trash-full' : 'user-trash');
     }
 
     /** menus.rs CMD_UNGROUP ("Ungroup"): roster.dissolve — the group's apps
@@ -2082,11 +2311,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
 
     /** Whether roster.add_separator_after(this entry) would add one: the
      * entry is pinned and not a separator, and no separator already follows
-     * it. (Groups count as their group here — no groups yet, so the entry
-     * itself is the top-level item.) */
+     * it. Running extras live in the running zone (roster.rs), where Windows
+     * offers no separator rows; neither does the trash. (Groups count as
+     * their group here.) */
     _canAddSeparatorAfter(index) {
         const entry = this._apps[index];
-        if (!entry || entry.separator)
+        if (!entry || entry.separator || entry.extra || entry.trash)
             return false;
         const next = this._apps[index + 1];
         return !(next && next.separator);
@@ -2094,17 +2324,22 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
 
     /** Adds a separator right after `index` (menus.rs CMD_ADD_SEPARATOR:
      * save, and the refresh comes from the config poll rebuilding). The id
-     * is the first number not already pinned, like roster.add_separator_after. */
+     * is the first number not already pinned, like roster.add_separator_after.
+     * Only the pinned layout persists: extras, the running-zone divider,
+     * trash and folders are not part of cfg.pins. */
     _addSeparatorAfter(index) {
         if (!this._canAddSeparatorAfter(index))
             return;
-        const ids = this._apps.map(a => a.id);
+        const anchor = this._apps[index];
+        const ids = this._apps
+            .filter(a => !a.folder && !a.extra && !a.auto && !a.trash)
+            .map(a => a.id);
         let number = 1;
         while (ids.includes(`${SEPARATOR_PREFIX}${number}`))
             number++;
-        ids.splice(index + 1, 0, `${SEPARATOR_PREFIX}${number}`);
+        ids.splice(ids.indexOf(anchor.id) + 1, 0, `${SEPARATOR_PREFIX}${number}`);
         writeConfig({...loadConfig(), pins: ids});
-        log(`muelle: added separator ${SEPARATOR_PREFIX}${number} after ${ids[index]}`);
+        log(`muelle: added separator ${SEPARATOR_PREFIX}${number} after ${anchor.id}`);
     }
 
     // --- animation ------------------------------------------------------------
@@ -2844,7 +3079,8 @@ function bareId(id) {
  * stands in the pin list, its members never appear top-level), pinned
  * folders (rendering.rs: appended after the pin walk) and separators, after
  * the with_groups repair. */
-function collectApps(configuredPins, configuredGroups, configuredFolders) {
+function collectApps(configuredPins, configuredGroups, configuredFolders,
+                     extra, cfg) {
     const byId = new Map();
     for (const info of Gio.AppInfo.get_all()) {
         const raw = info.get_id();
@@ -2919,6 +3155,28 @@ function collectApps(configuredPins, configuredGroups, configuredFolders) {
             entries.push(makeApp(id));
         }
     }
+    // roster.rs extra: running apps that are not pinned, in first-observed
+    // order. rendering.rs chains them onto the pinned apps (apps() =
+    // pinned.chain(extra)) and rendering.rs pinned_divider_at separates the
+    // two zones when separate_pinned is on (default true) — the port keeps
+    // the divider out of the persisted pin list (auto: true, _endDrag).
+    const extraIds = Array.isArray(extra) ? extra : [];
+    if (extraIds.length > 0) {
+        if (cfg && cfg.separatePinned !== false && entries.length > 0)
+            entries.push({
+                id: `${SEPARATOR_PREFIX}auto`,
+                name: null, gicon: null,
+                appInfo: null, shellApp: null,
+                separator: true, auto: true,
+            });
+        for (const id of extraIds) {
+            const bare = bareId(id);
+            if (byId.has(bare) && !seen.has(bare)) {
+                seen.add(bare);
+                entries.push({...makeApp(bare), extra: true});
+            }
+        }
+    }
     // folders.rs / rendering.rs: pinned folders trail the pin walk (Rust:
     // shortcuts -> folders -> downloads/Trash). They count toward appCount
     // (a folders-only dock is deliberate content, never a reseed) and carry
@@ -2949,16 +3207,17 @@ function collectApps(configuredPins, configuredGroups, configuredFolders) {
     if (appCount === 0) {
         if (pins.length === 0 && Array.isArray(configuredPins)) {
             // The user removed every pin on purpose: an empty dock is the
-            // honest answer, not a surprise reseed.
+            // honest answer, not a surprise reseed. rendering.rs still
+            // carries the Trash entry when show_trash is on.
             log('muelle: all pins removed; dock stays empty');
-            return [];
+            return withTrash([], cfg);
         }
         if (entries.length > 0) {
             // Only separators survived: that is the user's deliberate layout
             // (removing apps never strips separators in roster.rs), so keep
             // them rather than reseeding.
             log(`muelle: keeping ${entries.length} separator(s), no apps`);
-            return dropAdjacentSeparators(entries);
+            return withTrash(dropAdjacentSeparators(entries), cfg);
         }
         log('muelle: no configured pin is installed; falling back to seed');
     }
@@ -2979,10 +3238,11 @@ function collectApps(configuredPins, configuredGroups, configuredFolders) {
         if (entries.length > 0)
             log(`muelle: seeded ${entries.length} pins from `
                 + `${favorites.length > 0 ? 'GNOME favorites' : 'installed apps'}`);
-        return entries;
+        return withTrash(entries, cfg);
     }
-    log(`muelle: using ${entries.length} dock entries (${appCount} apps)`);
-    return dropAdjacentSeparators(entries);
+    const out = withTrash(dropAdjacentSeparators(entries), cfg);
+    log(`muelle: using ${out.length} dock entries (${appCount} apps)`);
+    return out;
 }
 
 // --- config: ~/.config/muelle/gnome-dock.json -------------------------------
@@ -2992,8 +3252,11 @@ function collectApps(configuredPins, configuredGroups, configuredFolders) {
 //    magnify: bool, range: px, stiffness: omega, iconSize: px,
 //    density: compact|normal|spacious, magnifiedSize: px,
 //    showIndicators: bool, showLabels: bool, position: left|right|bottom,
-//    edgeGap: 0..32 px, autoHide: bool, autoHideSpeed: smooth|normal|fast}
+//    edgeGap: 0..32 px, autoHide: bool, autoHideSpeed: smooth|normal|fast,
+//    showTrash: bool, separatePinned: bool}
 // pins null -> seed from SEED_CANDIDATES (first run); pins [] -> empty dock.
+// Running unpinned apps (roster.rs extra) are runtime-only on Windows too —
+// save_settings persists only pinned/recent — so they never touch this file.
 // groups mirror muelle-config DockGroup (camelCase {id, apps}); with_groups
 // mends them against the pin list on load (roster.rs).
 // pinnedFolders mirror muelle-config PinnedFolder (camelCase {path, view,
@@ -3075,6 +3338,10 @@ function loadConfig() {
         // to Fast (omega 36).
         autoHide: false,
         autoHideSpeed: AUTO_HIDE_SPEED_DEFAULT,
+        // config.rs: show_trash defaults to true; separate_pinned defaults
+        // to true (divider between pinned apps and running extras).
+        showTrash: true,
+        separatePinned: true,
     };
     try {
         const file = Gio.File.new_for_path(`${configDirPath()}/gnome-dock.json`);
@@ -3111,6 +3378,10 @@ function loadConfig() {
                 ? raw.autoHide : defaults.autoHide,
             autoHideSpeed: ['smooth', 'normal', 'fast'].includes(raw.autoHideSpeed)
                 ? raw.autoHideSpeed : defaults.autoHideSpeed,
+            showTrash: typeof raw.showTrash === 'boolean'
+                ? raw.showTrash : defaults.showTrash,
+            separatePinned: typeof raw.separatePinned === 'boolean'
+                ? raw.separatePinned : defaults.separatePinned,
         };
     } catch (e) {
         logError(e, 'muelle: config unreadable; using defaults');
@@ -3122,8 +3393,15 @@ function loadConfig() {
 
 export default class MuelleExtension extends Extension {
     enable() {
+        // Roster state that lives outside the config file (roster.rs extra):
+        // running unpinned apps in first-observed order, and the apps removed
+        // from the dock while running (drag-away / unpin — macOS behaviour,
+        // §20), which stay out until their windows close.
+        this._extra = [];
+        this._suppressed = [];
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders);
+        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders,
+                                 this._extra, cfg);
         if (apps.length === 0) {
             log('muelle: no pinned apps found; dock not added');
         } else {
@@ -3144,6 +3422,23 @@ export default class MuelleExtension extends Extension {
             // A drag persist reordered the pins: keep the stamp matching so
             // the config poll applies in place instead of rebuilding.
             this._pinKey = stamp;
+        };
+        this._dock._onSuppress = id => {
+            // Dragged away or unpinned while running: out of the strip until
+            // the app closes (_syncRunning lifts the suppression).
+            if (!this._suppressed.includes(id))
+                this._suppressed.push(id);
+            this._syncRunning();
+        };
+        this._dock._onPin = id => {
+            // "Keep in Dock": the app is pinned now; it leaves the extras and
+            // any suppression so the rebuild renders it in the pinned zone.
+            this._extra = this._extra.filter(x => x !== id);
+            this._suppressed = this._suppressed.filter(x => x !== id);
+            this._syncRunning();
+        };
+        this._dock._onExtraReorder = ids => {
+            this._extra = ids;
         };
         this._placeDock(monitor);
         Main.layoutManager.addChrome(this._dock, {
@@ -3169,7 +3464,8 @@ export default class MuelleExtension extends Extension {
 
     _applyConfig() {
         const cfg = loadConfig();
-        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders);
+        const apps = collectApps(cfg.pins, cfg.groups, cfg.pinnedFolders,
+                                 this._extra, cfg);
         if (apps.length === 0) {
             log('muelle: no pinned apps left; dock removed');
             if (this._dock) {
@@ -3232,17 +3528,97 @@ export default class MuelleExtension extends Extension {
         });
     }
 
-    /** Keep the indicator dots live: refresh on mutter window events and
-     * poll every second as the floor (the cost is one get_windows() per
-     * pinned app). GNOME 46 has no ui/windowTracker.js module; mutter's
-     * Meta.Display carries the window signals instead. */
+    /** roster.rs sync(), minus the recent list (Recents lands later): sweep
+     * mutter's windows for running apps; running unpinned apps join the
+     * strip in first-observed order, closed ones drop out. Suppressed
+     * apps (dragged away / unpinned while running) stay out until their
+     * windows close, then the suppression lifts and a later launch re-adds
+     * them. A changed extras list rebuilds the dock; otherwise the indicator
+     * dots and the trash icon state refresh in place. */
+    _syncRunning() {
+        if (!this._extra) // enable() has not run yet (signal fired early)
+            return;
+        const cfg = loadConfig();
+        const {pins, groups} = withGroups(cfg.pins, cfg.groups);
+        const pinnedSet = new Set();
+        for (const p of pins) {
+            if (typeof p !== 'string' || isSeparatorId(p))
+                continue;
+            const group = groups.find(g => g.id === p);
+            if (group) {
+                for (const m of group.apps)
+                    pinnedSet.add(bareId(m));
+            } else {
+                pinnedSet.add(bareId(p));
+            }
+        }
+        // Sweep mutter's window list the way altTab.js's getWindows does and
+        // map each taskbar-level window to its app: WindowTracker is the
+        // canonical "which app owns this window" source (AppSystem's running
+        // set came back empty in the nested probe).
+        const running = [];
+        try {
+            const tracker = Shell.WindowTracker.get_default();
+            for (const w of global.display.get_tab_list(
+                    Meta.TabList.NORMAL_ALL, null)) {
+                if (w.skip_taskbar)
+                    continue; // popups and dialogs are not dock-level apps
+                let app = null;
+                try {
+                    app = tracker.get_window_app(w);
+                } catch (e) {
+                    continue;
+                }
+                if (!app)
+                    continue;
+                const id = bareId(app.get_id());
+                if (id && !running.includes(id))
+                    running.push(id);
+            }
+        } catch (e) {
+            logError(e, 'muelle: window sweep failed');
+        }
+        // roster.rs: extra retains running only — suppression lifts when the
+        // windows close, so the next launch shows the app again.
+        this._suppressed = this._suppressed.filter(id => running.includes(id));
+        const before = this._extra.join(',');
+        this._extra = this._extra.filter(id => running.includes(id)
+            && !this._suppressed.includes(id));
+        for (const id of running) {
+            if (pinnedSet.has(id) || this._suppressed.includes(id)
+                || this._extra.includes(id))
+                continue;
+            this._extra.push(id);
+        }
+        if (this._extra.join(',') !== before) {
+            // _applyConfig handles both shapes: rebuild an existing strip, or
+            // add one when the dock was removed (showTrash off, no pins).
+            log(`muelle: running apps -> [${this._extra.join(', ')}]`);
+            this._applyConfig();
+            return; // the rebuilt dock refreshes its own state
+        }
+        if (!this._dock)
+            return;
+        this._dock._updateIndicators();
+        // recycle_bin::has_items: keep the trash icon honest between menus.
+        const full = trashHasItems();
+        if (full !== this._dock._trashFull) {
+            this._dock._trashFull = full;
+            this._dock._refreshTrashIcon();
+        }
+    }
+
+    /** Keep the indicator dots live and fold running unpinned apps into the
+     * strip (roster.rs sync): refresh on mutter window events and poll every
+     * second as the floor (one tab-list scan per tick). GNOME 46 has no
+     * ui/windowTracker.js module; mutter's Meta.Display carries the window
+     * signals instead. */
     _startIndicatorWatch() {
         this._wtIds = [];
         for (const signal of ['window-created', 'window-closed']) {
             try {
                 this._wtIds.push(global.display.connect(signal, () => {
-                    if (this._dock)
-                        this._dock._updateIndicators();
+                    this._syncRunning();
                 }));
             } catch (e) {
                 // signal absent in this shell build; the poll covers it
@@ -3250,8 +3626,7 @@ export default class MuelleExtension extends Extension {
         }
         this._indPollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT_IDLE, 1,
             () => {
-                if (this._dock)
-                    this._dock._updateIndicators();
+                this._syncRunning();
                 return GLib.SOURCE_CONTINUE;
             });
     }

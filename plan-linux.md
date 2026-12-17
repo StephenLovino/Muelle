@@ -1322,6 +1322,27 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   the pointer is inside; `_onLeave` restarts the delay so the keep-alive
   can't shorten the post-leave grace. Nested shell: dock loads with
   auto-hide, zero JS errors (pointer paths need a real session).
+- Running apps and Trash (user request 2026-12-17): unpinned running apps
+  now join the dock. `_syncRunning` sweeps mutter's window list (the
+  altTab.js `get_tab_list(NORMAL_ALL)` + `WindowTracker.get_window_app`
+  idiom — `AppSystem.get_apps` is not bound in gjs 46) and appends new
+  running-not-pinned apps to a runtime-only `extra` list (roster.rs
+  sync; save_settings persists only pinned/recent on Windows too), rendered
+  after the pinned zone behind a non-persisted auto separator
+  (`separate_pinned`, default true; extras drag-reorder in memory only).
+  The app menu's Remove-from-Dock becomes the menus.rs Keep-in-Dock toggle
+  ("✓ " prefix when pinned — this build's PopupMenuItem has no check API).
+  Trash (`show_trash`, default true) trails the strip: click opens
+  `trash:///`, the menu is Open / Empty Trash (sensitive while
+  `~/.local/share/Trash/files` holds anything), and Empty confirms through a
+  ModalDialog before deleting the files+info entries; the icon switches
+  `user-trash` ↔ `user-trash-full` on the 1s poll. Nested-shell verified:
+  8 pins + auto separator + extra + trash = 11 entries, the sweep rebuilt
+  the strip when a phantom extra dropped, 0 JS errors, and the user's
+  config file was byte-identical afterwards (extras never persist). The
+  nested sandbox never maps GTK windows (calculator connects but no window
+  reaches mutter's tab list), so the window sweep itself awaits the real
+  session.
 
 **Deviations** (per §20 rules): pins seed only — `config.json` is not read
 yet (no TOML parser in the extension); primary monitor only; the chrome actor
@@ -1378,7 +1399,14 @@ smooth setting reads as a gentle slide rather than a front-loaded spring
 (user request 2026-12-17); first-run pin seeding prefers
 `org.gnome.shell favorite-apps` over the bundled candidate list (Windows
 `seed_ids` has no favorites analogue) so a fresh dock inherits what the user
-already pinned to their shell dock.
+already pinned to their shell dock; drag-away or unpinning a running app
+removes it from the dock immediately (macOS behaviour, via a suppression
+list lifted when its windows close) while Windows keeps it until close
+(roster.unpin → extra.insert(0)) (user request 2026-12-17); Trash is the
+freedesktop trash (~/.local/share/Trash files + info entries) with a
+ModalDialog confirmation standing in for SHEmptyRecycleBinW's native
+dialog, and has_items enumerates the files directory rather than
+SHQueryRecycleBinW.
 
 ## 21. Glossary
 
