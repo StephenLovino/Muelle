@@ -1295,6 +1295,22 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   `gnome-extensions` tool queries the running shell, so directories added
   after login are invisible to `enable` until re-login (set the uuid in
   `org.gnome.shell enabled-extensions` directly for the next login).
+- Pin seeding now inherits the user's real pins: `org.gnome.shell
+  favorite-apps` (the list the Zorin dock and dash-to-dock read) is the
+  first seed pool — bare ids, de-duplicated, installed-only, in their order
+  — with the bundled `SEED_CANDIDATES` list as fallback for machines with no
+  favorites (mirrored in prefs.js `seedPins()`). Nested shell verified with
+  an empty config: `seeded 8 pins from GNOME favorites`, dock placed, zero
+  JS errors; the live session's ≤1 s config poll rebuilt the running dock
+  onto the user's eight favorites when the config was edited.
+- Auto-hide slide remapped slower on Linux (deviation, user request
+  2026-12-17): the Windows omegas (smooth 16 / normal 24 / fast 36) are
+  halved to 8 / 12 / 18. A critically damped spring is front-loaded — at the
+  Windows smooth omega the slide is already ~83 % travelled in 200 ms — so
+  "smooth" still read as fast on screen; halving doubles every settle time
+  (smooth ~750 ms, normal ~500 ms, fast ~333 ms) for a visibly gentler
+  slide. The ordering and the fixed 300 ms hide delay are unchanged; the
+  dock constructor and the live `setAnimParams` retune read the same table.
 
 **Deviations** (per §20 rules): pins seed only — `config.json` is not read
 yet (no TOML parser in the extension); primary monitor only; the chrome actor
@@ -1345,7 +1361,13 @@ paths match case-sensitively on Linux (Rust `eq_ignore_ascii_case`);
 dragging files out of a folder view (the Rust OLE drop) has no counterpart;
 "Open in File Explorer" is labelled "Open" and launches through
 `Gio.AppInfo.launch_default_for_uri`; dark glass
-only; `shell-version` pinned to `["46"]` (risk R4: per-release updates).
+only; `shell-version` pinned to `["46"]` (risk R4: per-release updates); auto-hide
+slide frequencies halved from the Windows omegas (16/24/36 → 8/12/18) so the
+smooth setting reads as a gentle slide rather than a front-loaded spring
+(user request 2026-12-17); first-run pin seeding prefers
+`org.gnome.shell favorite-apps` over the bundled candidate list (Windows
+`seed_ids` has no favorites analogue) so a fresh dock inherits what the user
+already pinned to their shell dock.
 
 ## 21. Glossary
 

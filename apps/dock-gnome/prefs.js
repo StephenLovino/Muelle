@@ -218,11 +218,25 @@ function installedApps() {
     return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** The pins a fresh dock would show (extension.js SEED_CANDIDATES pass). */
+/** The pins a fresh dock would show: the user's GNOME favorites first
+ * (installed-only, in order — what the Zorin dock and dash-to-dock read),
+ * falling back to SEED_CANDIDATES. Mirrors extension.js favoritePins(). */
 function seedPins() {
     const installed = new Set(installedApps().map(a => a.id));
+    const favorites = [];
+    try {
+        const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+        for (const fav of settings.get_strv('favorite-apps')) {
+            const id = fav.endsWith('.desktop') ? fav.slice(0, -8) : fav;
+            if (id && !favorites.includes(id))
+                favorites.push(id);
+        }
+    } catch (e) {
+        // No readable favorites: fall through to the candidate list.
+    }
+    const pool = favorites.filter(id => installed.has(id));
     const ids = [];
-    for (const candidate of SEED_CANDIDATES) {
+    for (const candidate of pool.length > 0 ? pool : SEED_CANDIDATES) {
         if (installed.has(candidate) && !ids.includes(candidate))
             ids.push(candidate);
         if (ids.length >= SEED_LIMIT)

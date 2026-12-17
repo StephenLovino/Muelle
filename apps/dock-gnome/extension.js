@@ -82,6 +82,26 @@ const SEED_CANDIDATES = [
 /** How many seeded pins the dock shows on a first run. */
 const SEED_LIMIT = 10;
 
+/** The user's real pins: org.gnome.shell favorite-apps (the list the Zorin
+ * dock and dash-to-dock read), bare ids, de-duplicated, in order. Empty if
+ * the schema is unreadable — the caller then falls back to SEED_CANDIDATES
+ * rather than assuming our seeds are what the user decided. */
+function favoritePins() {
+    try {
+        const settings = new Gio.Settings({schema_id: 'org.gnome.shell'});
+        const ids = [];
+        for (const fav of settings.get_strv('favorite-apps')) {
+            const id = bareId(fav);
+            if (id && !ids.includes(id))
+                ids.push(id);
+        }
+        return ids;
+    } catch (e) {
+        log(`muelle: favorite-apps unreadable (${e.message ?? e}); using seed list`);
+        return [];
+    }
+}
+
 const REST_DISTANCE = 0.001; // spring.rs
 const REST_VELOCITY = 0.01; // spring.rs
 
@@ -126,7 +146,14 @@ const EDGE_GAP_MAX = 32;
 // dock reveals, the 2 px edge strip that counts as "at the edge", the poll
 // interval while hidden (edge_watch SAMPLE_MS), and SHADOW_ROOM which is
 // part of slide_distance (dock.height + edge_gap + room).
-const AUTO_HIDE_OMEGA = { smooth: 16.0, normal: 24.0, fast: 36.0 };
+//
+// DEVIATION (2026-12-17, user request): the Windows frequencies (16/24/36)
+// are halved here. A critically damped spring is front-loaded — at the
+// Windows smooth omega the slide is already ~83 % travelled in 200 ms — so
+// "smooth" still read as fast on screen. Halving doubles every settle time
+// (smooth ~750 ms, normal ~500 ms, fast ~333 ms) for a visibly gentler
+// slide; the ordering and the 300 ms hide delay are unchanged.
+const AUTO_HIDE_OMEGA = { smooth: 8.0, normal: 12.0, fast: 18.0 };
 const AUTO_HIDE_SPEED_DEFAULT = 'fast';
 const HIDE_DELAY_MS = 300;
 const REVEAL_DWELL_MS = 180;
@@ -2766,8 +2793,9 @@ function bareId(id) {
     return id.endsWith('.desktop') ? id.slice(0, -8) : id;
 }
 
-/** First-run seed (app_config.rs::seed_ids): the candidate list restricted
- * to installed apps, in preference order, capped at SEED_LIMIT. Display
+/** First-run seed (app_config.rs::seed_ids, GNOME deviation 2026-12-17):
+ * the user's GNOME favorites first (favoritePins, installed-only), falling
+ * back to the candidate list, capped at SEED_LIMIT. Display
  * entries in roster order: apps, groups (roster.rs apps() — a group id
  * stands in the pin list, its members never appear top-level), pinned
  * folders (rendering.rs: appended after the pin walk) and separators, after
@@ -2891,14 +2919,22 @@ function collectApps(configuredPins, configuredGroups, configuredFolders) {
         log('muelle: no configured pin is installed; falling back to seed');
     }
     if (appCount === 0) {
-        for (const candidate of SEED_CANDIDATES) {
+        // Inherit the user's real pins first: GNOME favorites (favoritePins,
+        // installed-only, in their order). The bundled candidate list is the
+        // fallback for machines with no favorites — never the default, so a
+        // fresh dock shows what the user already pinned to their shell dock.
+        const favorites = favoritePins()
+            .filter(id => byId.has(id) && !seen.has(id));
+        const pool = favorites.length > 0 ? favorites : SEED_CANDIDATES;
+        for (const candidate of pool) {
             if (byId.has(candidate) && !seen.has(candidate))
                 entries.push(makeApp(candidate));
             if (entries.length >= SEED_LIMIT)
                 break;
         }
         if (entries.length > 0)
-            log(`muelle: seeded ${entries.length} pins from installed apps`);
+            log(`muelle: seeded ${entries.length} pins from `
+                + `${favorites.length > 0 ? 'GNOME favorites' : 'installed apps'}`);
         return entries;
     }
     log(`muelle: using ${entries.length} dock entries (${appCount} apps)`);
