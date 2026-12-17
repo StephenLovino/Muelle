@@ -1311,6 +1311,17 @@ Initial entries (all **proposed**; Ismail confirms or replaces them):
   (smooth ~750 ms, normal ~500 ms, fast ~333 ms) for a visibly gentler
   slide. The ordering and the fixed 300 ms hide delay are unchanged; the
   dock constructor and the live `setAnimParams` retune read the same table.
+- Fix (user report, 2026-12-17): the dock could hide from under a stationary
+  pointer right after revealing — the actor's allocation never moves (the
+  children slide inside it), so a pointer already over the strip when the
+  dock reveals never fires a fresh enter-event, `_hover` stayed false, and
+  the 300 ms timer hid the dock before it could be clicked. The hide timer
+  now position-checks the pointer against a Windows-style hover zone
+  (`LEAVE_HALO` 15 px around the allocation, extended to the screen edge
+  across the strip so the edge gap and reveal strip count) and re-arms while
+  the pointer is inside; `_onLeave` restarts the delay so the keep-alive
+  can't shorten the post-leave grace. Nested shell: dock loads with
+  auto-hide, zero JS errors (pointer paths need a real session).
 
 **Deviations** (per §20 rules): pins seed only — `config.json` is not read
 yet (no TOML parser in the extension); primary monitor only; the chrome actor

@@ -160,6 +160,10 @@ const REVEAL_DWELL_MS = 180;
 const REVEAL_STRIP = 2;
 const HIDE_POLL_MS = 80;
 const SHADOW_ROOM = 44.0;
+// Hover-zone margin around the dock (app.rs LEAVE_HALO): the pointer here
+// keeps the dock open — position-checked in the hide timer, since the
+// actor's allocation never moves and enter-events can't see the slide.
+const HOVER_HALO = 15.0;
 
 // Drag-to-reorder (app/drag.rs): a press becomes a drag once the pointer
 // moves past the system drag threshold (SM_CXDRAG, 4 px typical); pulling
@@ -1194,6 +1198,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         if (this._isHidden())
             return Clutter.EVENT_PROPAGATE;
         // Auto-hide: away again unless the pointer stays (HIDE_DELAY_MS).
+        // Restart the delay: the keep-alive re-arm (pointer was inside the
+        // strip at its last check) would otherwise fire soon after the
+        // pointer leaves, cutting the grace period short.
+        this._cancelHide();
         this._scheduleHide();
         if (!this._magnify) {
             this._updateGeometry();
@@ -1576,9 +1584,45 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             if (this._hover || menuOpen || this._dragIndex >= 0
                     || this._folderStack)
                 return GLib.SOURCE_REMOVE;
+            // Position check (Windows: leave_if_outside against hover_zone):
+            // the actor's allocation never moves — the children slide inside
+            // it — so a pointer already over the strip when the dock reveals
+            // never fires a fresh enter-event, and _hover stays false. The
+            // dock must not vanish from under it: re-arm while the pointer
+            // is inside the strip, hide once it has genuinely left.
+            if (this._pointerInDock()) {
+                this._scheduleHide();
+                return GLib.SOURCE_REMOVE;
+            }
             this._hideDock();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    /** True while the pointer is inside the dock's hover zone: the actor's
+     * allocation widened by the Windows hover halo (LEAVE_HALO, 15 px) on
+     * the sides and rise, and out to the screen edge across it — the edge
+     * gap and the 2 px reveal strip count as "at the dock", whatever the
+     * configured gap. Stage coordinates, like _pollEdge. */
+    _pointerInDock() {
+        const [px, py] = global.get_pointer();
+        const monitor = Main.layoutManager.monitors[this._monitorIndex];
+        const halo = HOVER_HALO;
+        let x0 = this._stageX - halo;
+        let x1 = this._stageX + this.get_width() + halo;
+        let y0 = this._stageY - halo;
+        let y1 = this._stageY + this.get_height() + halo;
+        if (monitor) {
+            if (this._position === 'bottom')
+                y1 = Math.max(y1, monitor.y + monitor.height);
+            else if (this._position === 'top')
+                y0 = Math.min(y0, monitor.y);
+            else if (this._position === 'left')
+                x0 = Math.min(x0, monitor.x);
+            else
+                x1 = Math.max(x1, monitor.x + monitor.width);
+        }
+        return px >= x0 && px < x1 && py >= y0 && py < y1;
     }
 
     _cancelHide() {
