@@ -21,6 +21,19 @@ is needed for prefs; only new extension *code* needs logout/login.
 Right-clicking a dock icon opens a small menu (Open / Remove from Dock);
 removing the last pin leaves an empty dock until you add one back.
 
+## Window previews
+
+Hovering a running app shows a card for each of its open windows (two Chrome
+profiles, say) with a live picture and the window's title. Click a card to
+switch to that window, including a minimized one or one on another workspace;
+the x or a middle click closes it. With more windows than fit (at most 5
+cards), scroll over the panel for the rest. A group shows its members' windows
+together. Settings → *Window previews on hover* picks Always, Only with
+several windows, or Never.
+
+The pictures are `Clutter.Clone`s of mutter's window actors: nothing is
+captured or stored, and they exist only while the panel is open.
+
 GNOME's Mutter implements neither layer-shell nor any docking protocol for
 third parties (plan-linux.md §4.3), so this is option B of that section: the
 dock re-implemented in GJS/St on top of `Main.layoutManager.addChrome`.
@@ -50,6 +63,9 @@ shell instead: `gnome-shell --nested` (it loads the same extensions; disable
 - **Motion defaults are softer than the Rust scene** (range 3·icon = 144 px
   vs 4.4·icon, spring omega 16 vs 30): the Rust numbers made the whole strip
   dance on a ~10-icon dock. Both are sliders in the settings window.
+- **Window previews default to Always**; Windows defaults to *Only with several
+  windows*. Not ported: the full-size peek while hovering a card, and Escape to
+  dismiss (the focused app keeps the keyboard).
 - **Monitors**: the primary monitor only; per-output docks land later.
 - **Reserved strip**: the chrome actor carries the magnification headroom,
   so mutter reserves ~82 px instead of the Rust exclusive zone (57 px resting
@@ -67,6 +83,6 @@ shell instead: `gnome-shell --nested` (it loads the same extensions; disable
   focused, a stopped app gets `open_new_window(-1)`, with a `Gio.AppInfo`
   fallback; `Terminal=true` entries are not wrapped in a terminal emulator
   yet, same as the Rust dock's Phase 2 note.
-- Clicks are verified by hand on the live session (a nested test shell has
-  no pointer input); the transform/hit-test math was probe-verified on
+- A headless test shell can be driven with a Clutter virtual pointer
+  (`gnome-shell --headless` under `dbus-run-session`); the transform/hit-test math was probe-verified on
   mutter 46.

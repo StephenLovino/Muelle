@@ -120,3 +120,46 @@
     font-size: 12px;
     text-align: right;
 }
+
+/* Hover window previews (multi_window_view.rs). Less see-through than the
+   dock strip: the cards carry text over whatever window is behind them. */
+.muelle-preview {
+    background-color: rgba(30, 30, 35, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 14px;
+}
+
+.muelle-preview-card {
+    border-radius: 9px;
+    padding: 0;
+}
+
+.muelle-preview-focused {
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+.muelle-preview-card:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.muelle-preview-title {
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.muelle-preview-count {
+    color: rgba(255, 255, 255, 0.7);
+    font-size: 11px;
+}
+
+.muelle-preview-close {
+    color: rgba(255, 255, 255, 0.6);
+    border-radius: 999px;
+    padding: 0;
+}
+
+.muelle-preview-close:hover {
+    color: white;
+    background-color: rgba(232, 72, 72, 0.95);
+}

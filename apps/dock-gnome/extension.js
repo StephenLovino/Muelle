@@ -22,7 +22,8 @@
 // indicator dots (scene.rs: 4px dot, 2px edge margin, under the icon),
 // the click semantics (app.rs: front app minimizes, otherwise focus the
 // newest window), the launch bounce, and the hover name label
-// (WindowPreviews::Never: "magnifies the icon and names the app").
+// (WindowPreviews::Never: "magnifies the icon and names the app"). Hovering a
+// running app opens live previews of its windows (MuellePreview below).
 
 import Clutter from 'gi://Clutter';
 import GObject from 'gi://GObject';
@@ -178,6 +179,23 @@ const HOVER_HALO = 15.0;
 // roster.pin_before semantics: the dragged icon lands before the first
 // other icon whose centre is ahead of the pointer.
 const DRAG_THRESHOLD = 4;
+
+// Hover window previews (multi_window_view.rs): card metrics and the leave
+// delay are the Windows ones; scaled by iconSize/48 like the folder stack.
+const WINDOW_PREVIEWS = ['always', 'multiple', 'never'];
+const WINDOW_PREVIEWS_DEFAULT = 'always';
+const PREVIEW_PADDING = 6.0;
+const PREVIEW_GAP = 6.0;
+const PREVIEW_CARD_WIDTH = 216.0;
+const PREVIEW_CARD_HEIGHT = 152.0;
+const PREVIEW_CAPTION = 30.0;
+const PREVIEW_INSET = 4.0;
+const PREVIEW_HEADER = 24.0;
+const PREVIEW_MAX_CARDS = 5; // per page; the wheel turns pages
+const PREVIEW_OPEN_MS = 250; // hover dwell before the first panel
+const PREVIEW_SWITCH_MS = 120; // from one icon to the next, panel open
+const PREVIEW_LEAVE_MS = 400; // LEAVE_DELAY: time to reach the panel
+const PREVIEW_POLL_MS = 100; // pointer check, only while a panel is open
 const REMOVE_DISTANCE = 0.8;
 
 // User separators (roster.rs SEPARATOR_PREFIX, issue #152 — macOS-style
@@ -1192,6 +1210,12 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._onExtraReorder = null; // extras' new display order after a drag
         this._folderStack = null; // the open Grid/Fan folder panel, if any
 
+        // Hover window previews (see _trackPreview).
+        this._previewMode = cfg.windowPreviews ?? WINDOW_PREVIEWS_DEFAULT;
+        this._preview = null; // the open MuellePreview panel, if any
+        this._previewWant = null; // id of the entry under the pointer
+        this._previewTimer = 0; // one-shot open/switch delay
+
         this.connect('enter-event', this._onEnter.bind(this));
         this.connect('motion-event', this._onMotion.bind(this));
         this.connect('leave-event', this._onLeave.bind(this));
@@ -1200,6 +1224,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this.connect('destroy', () => {
             this._closeAppMenu();
             this._closeFolderStack();
+            this._closePreview(true);
             this._cancelHide();
             this._stopWatch();
             this._stopTicks();
@@ -1273,6 +1298,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                     this._startDrag(index);
             }
         }
+        this._trackPreview();
         if (!this._magnify) {
             // No ticks run with magnification off; relayout so the hover
             // label and dots still track the pointer.
@@ -1292,6 +1318,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._hover = false;
         this._hoverIndex = -1;
         this._cursor = null;
+        this._trackPreview();
         if (this._isHidden())
             return Clutter.EVENT_PROPAGATE;
         // Auto-hide: away again unless the pointer stays (HIDE_DELAY_MS).
@@ -1319,6 +1346,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const button = event.get_button();
         const cursor = x - this._restOffset;
         const index = this._iconIndexAt(cursor);
+        // Any press is a decision about the icon: the previews get out of the
+        // way and stay away until the pointer reaches another icon.
+        this._closePreview();
         if (button === 3) {
             if (index >= 0)
                 this._showAppMenu(index);
@@ -1680,6 +1710,8 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._slideSpring.target = 1.0;
         this._closeAppMenu();
         this._closeFolderStack();
+        this._closePreview();
+        this._previewWant = null;
         this._hover = false;
         this._hoverIndex = -1;
         this._cursor = null;
@@ -1695,9 +1727,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             return;
         this._hideId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HIDE_DELAY_MS, () => {
             this._hideId = 0;
-            const menuOpen = this._appMenu && this._appMenu.actor.get_mapped();
+            const menuOpen = this._appMenu?.isOpen;
             if (this._hover || menuOpen || this._dragIndex >= 0
-                    || this._folderStack)
+                    || this._folderStack || this._preview)
                 return GLib.SOURCE_REMOVE;
             // Position check (Windows: leave_if_outside against hover_zone):
             // the actor's allocation never moves — the children slide inside
@@ -1822,6 +1854,103 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._updateGeometry();
     }
 
+    // --- hover window previews ------------------------------------------------
+
+    /** The entry's dock-level windows, oldest first, so a card keeps its
+     * place while the user switches between windows (get_windows() sorts by
+     * last use). A group shows the windows of all its members. */
+    _previewWindows(app) {
+        if (!app || app.separator || app.folder || app.trash)
+            return [];
+        const windows = [];
+        for (const a of app.group ? app.memberApps : [app.shellApp]) {
+            if (!a)
+                continue;
+            for (const w of a.get_windows()) {
+                if (!w.skip_taskbar && !w.is_attached_dialog())
+                    windows.push(w);
+            }
+        }
+        return windows.sort((a, b) =>
+            a.get_stable_sequence() - b.get_stable_sequence());
+    }
+
+    /** Whether the previews setting covers this many windows
+     * (muelle-config WindowPreviews). */
+    _previewsApply(count) {
+        return this._previewMode === 'multiple' ? count > 1
+            : this._previewMode === 'always' && count > 0;
+    }
+
+    /** Follows the hovered entry: a dwell opens its previews, a shorter one
+     * moves an open panel to another icon. Leaving the dock only cancels a
+     * pending open; the panel itself watches the pointer (_pollPointer). */
+    _trackPreview() {
+        const busy = this._press || this._dragIndex >= 0;
+        const id = busy || this._hoverIndex < 0
+            ? null : this._apps[this._hoverIndex]?.id ?? null;
+        if (id === this._previewWant)
+            return;
+        this._previewWant = id;
+        this._cancelPreviewTimer();
+        if (id === null || this._previewMode === 'never'
+            || this._preview?.entryId === id)
+            return;
+        this._previewTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            this._preview ? PREVIEW_SWITCH_MS : PREVIEW_OPEN_MS, () => {
+                this._previewTimer = 0;
+                this._openPreview(id);
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _cancelPreviewTimer() {
+        if (this._previewTimer) {
+            GLib.source_remove(this._previewTimer);
+            this._previewTimer = 0;
+        }
+    }
+
+    _openPreview(id) {
+        const index = this._apps.findIndex(a => a.id === id);
+        const app = this._apps[index];
+        const switching = this._preview !== null;
+        this._closePreview(switching);
+        if (!app || this._isHidden() || this._folderStack
+            || this._appMenu?.isOpen
+            || !this._previewsApply(this._previewWindows(app).length))
+            return;
+        const monitor = Main.layoutManager.monitors[this._monitorIndex];
+        if (!monitor)
+            return;
+        // Anchored to the icon's resting centre and the dock's inner side, so
+        // the panel holds still while the magnified icons move.
+        const rest = this._restRects[index];
+        this._preview = new MuellePreview({
+            entryId: id,
+            dock: this,
+            monitor,
+            edge: this._position,
+            center: (this._vertical ? this._stageY : this._stageX)
+                + this._restOffset + rest.x + rest.width / 2.0,
+            scale: Math.max(1.0, this._iconSize / 48.0),
+            apps: (app.group ? app.memberApps : [app.shellApp]).filter(a => a),
+            listWindows: () => this._previewWindows(app),
+            animate: !switching,
+        });
+        this._updateGeometry(); // the name label gives way to the panel
+    }
+
+    _closePreview(immediate = false) {
+        this._cancelPreviewTimer();
+        const panel = this._preview;
+        if (!panel)
+            return;
+        this._preview = null;
+        panel.close(immediate);
+        this._scheduleHide(); // the open panel was holding the dock
+    }
+
     // --- right-click menu ---------------------------------------------------
 
     /** Icon context menu (Open / Remove from Dock), anchored over the icon.
@@ -1845,7 +1974,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const side = this._position === 'left' ? St.Side.RIGHT
             : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
         const menu = new PopupMenu.PopupMenu(this, alignment, side);
-        Main.uiGroup.add_actor(menu.actor);
+        Main.uiGroup.add_child(menu.actor);
         if (app.separator) {
             // menus.rs Role::Separator: Remove from Dock only.
             const remove = new PopupMenu.PopupMenuItem('Remove from Dock');
@@ -1983,8 +2112,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             });
             menu.addMenuItem(keep);
         }
-        this._appMenu = menu;
-        menu.open();
+        this._presentMenu(menu);
     }
 
     /** The unfolded group (groups.rs::open_group_view): the member apps
@@ -2007,7 +2135,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const side = this._position === 'left' ? St.Side.RIGHT
             : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
         const menu = new PopupMenu.PopupMenu(this, alignment, side);
-        Main.uiGroup.add_actor(menu.actor);
+        Main.uiGroup.add_child(menu.actor);
         app.members.forEach((member, k) => {
             const item = new PopupMenu.PopupMenuItem(app.memberNames[k]);
             item.connect('activate', () => {
@@ -2016,8 +2144,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
             });
             menu.addMenuItem(item);
         });
-        this._appMenu = menu;
-        menu.open();
+        this._presentMenu(menu);
         log(`muelle: group view opened for ${app.id} (${app.members.length} apps)`);
     }
 
@@ -2047,7 +2174,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         const side = this._position === 'left' ? St.Side.RIGHT
             : this._position === 'right' ? St.Side.LEFT : St.Side.TOP;
         const menu = new PopupMenu.PopupMenu(this, alignment, side);
-        Main.uiGroup.add_actor(menu.actor);
+        Main.uiGroup.add_child(menu.actor);
         if (items === null) {
             menu.addMenuItem(new PopupMenu.PopupMenuItem('Folder unavailable',
                 {reactive: false, hover: false}));
@@ -2065,8 +2192,7 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
                 menu.addMenuItem(menuItem);
             }
         }
-        this._appMenu = menu;
-        menu.open();
+        this._presentMenu(menu);
         log(`muelle: folder view opened for ${app.path} ` +
             `(${items === null ? 'unavailable' : `${items.length} items`})`);
     }
@@ -2155,23 +2281,30 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         }
     }
 
+    /** Opens a dock menu under a PopupMenuManager, which closes it on Escape
+     * or a click elsewhere. */
+    _presentMenu(menu) {
+        this._appMenu = menu;
+        this._menuManager ??= new PopupMenu.PopupMenuManager(this);
+        this._menuManager.addMenu(menu);
+        menu.connect('open-state-changed', (_menu, open) => {
+            if (!open && this._appMenu === menu)
+                this._closeAppMenu();
+        });
+        menu.open();
+    }
+
     _closeAppMenu() {
         if (!this._appMenu)
             return;
         const menu = this._appMenu;
         this._appMenu = null;
-        try {
-            menu.close();
-        } catch (e) {
-            // already closed; nothing to do
-        }
-        try {
-            const parent = menu.actor.get_parent();
-            if (parent)
-                parent.remove_actor(menu.actor);
-        } catch (e) {
-            // actor already gone
-        }
+        menu.close();
+        // Not now: this may run inside one of the menu's own signal handlers.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            menu.destroy();
+            return GLib.SOURCE_REMOVE;
+        });
         // The menu was holding the dock open (hide_if_unused hold list);
         // re-arm the away delay now that it is gone.
         this._scheduleHide();
@@ -2511,7 +2644,10 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
      * origin + local layout. */
     _updateLabel(m) {
         if (!this._showLabels || this._hoverIndex < 0 || !this._hover
-            || this._slideSpring.value > 0.02) {
+            || this._slideSpring.value > 0.02
+            // the panel's cards name the windows; a label would cover them
+            || (this._preview
+                && this._preview.entryId === this._apps[this._hoverIndex]?.id)) {
             this._label.hide();
             return;
         }
@@ -2556,6 +2692,9 @@ var MuelleDock = GObject.registerClass(class MuelleDock extends St.Widget {
         this._spring.omega = cfg.stiffness;
         this._showIndicators = cfg.showIndicators !== false;
         this._showLabels = cfg.showLabels !== false;
+        this._previewMode = cfg.windowPreviews ?? WINDOW_PREVIEWS_DEFAULT;
+        if (this._previewMode === 'never')
+            this._closePreview();
         // Auto-hide retune (config.rs hides_automatically is polled every
         // frame; the 1 s config poll drives it here).
         const autoHide = cfg.autoHide === true;
@@ -3064,6 +3203,302 @@ extends St.Widget {
     }
 });
 
+// --- hover window previews (multi_window_view.rs) ----------------------------
+
+/** Where the panel goes and how many cards fit on a page: above a bottom dock,
+ * beside a side one, inside the monitor (MultiWindowLayout::new). */
+function previewLayout(monitor, edge, dockRect, center, scale, count) {
+    const pad = PREVIEW_PADDING * scale;
+    const gap = PREVIEW_GAP * scale;
+    const cardW = Math.round(PREVIEW_CARD_WIDTH * scale);
+    const cardH = Math.round(PREVIEW_CARD_HEIGHT * scale);
+    const room = edge === 'left' ? monitor.x + monitor.width - dockRect.right
+        : edge === 'right' ? dockRect.left - monitor.x : monitor.width;
+    const perPage = Math.min(Math.max(Math.floor(
+        (room - 32 * scale - 2 * pad + gap) / (cardW + gap)), 1),
+        PREVIEW_MAX_CARDS);
+    const shown = Math.min(count, perPage);
+    const header = count > perPage ? Math.round(PREVIEW_HEADER * scale) : 0;
+    const width = Math.ceil(2 * pad + shown * cardW + (shown - 1) * gap);
+    const height = Math.ceil(2 * pad + header + cardH);
+    const clamp = (v, lo, hi) => Math.round(Math.max(lo, Math.min(v, hi)));
+    const clampX = v => clamp(v, monitor.x, monitor.x + monitor.width - width);
+    const clampY = v => clamp(v, monitor.y, monitor.y + monitor.height - height);
+    let x, y;
+    if (edge === 'left') {
+        x = clampX(dockRect.right);
+        y = clampY(center - height / 2);
+    } else if (edge === 'right') {
+        x = clampX(dockRect.left - width);
+        y = clampY(center - height / 2);
+    } else {
+        x = clampX(center - width / 2);
+        y = clampY(dockRect.top - height);
+    }
+    return {x, y, width, height, pad, gap, cardW, cardH, header, perPage};
+}
+
+/** A window title without the trailing app name every card would repeat
+ * ("Inbox - Google Chrome" -> "Inbox"). */
+function previewTitle(window, appNames) {
+    const title = window.get_title() ?? '';
+    for (const name of appNames) {
+        for (const dash of ['-', '–', '—']) {
+            const suffix = ` ${dash} ${name}`;
+            if (title.length > suffix.length && title.endsWith(suffix))
+                return title.slice(0, -suffix.length);
+        }
+    }
+    return title || appNames[0] || '';
+}
+
+// One card per open window of the hovered app, each with a live picture (a
+// Clutter.Clone of mutter's own window actor: nothing is captured or kept).
+// Click switches to the window, the x or a middle click closes it, the wheel
+// turns pages. The panel closes itself once the pointer has been away from
+// both it and its icon for PREVIEW_LEAVE_MS.
+var MuellePreview = GObject.registerClass(class MuellePreview extends St.Widget {
+    _init(opts) {
+        super._init({reactive: true, style_class: 'muelle-preview'});
+        this._opts = opts;
+        this.entryId = opts.entryId;
+        this._names = opts.apps.map(a => a.get_name());
+        this._page = 0;
+        this._cards = [];
+        this._closed = false;
+        this._awaySince = 0;
+        this._pollId = 0;
+
+        // Chrome, so it takes input on every session type; no struts.
+        Main.layoutManager.addTopChrome(this);
+        for (const app of opts.apps)
+            app.connectObject('windows-changed', () => this._rebuild(), this);
+        this.connect('scroll-event', this._onScroll.bind(this));
+        this.connect('destroy', () => this._stopPoll());
+        this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PREVIEW_POLL_MS,
+            () => this._pollPointer());
+        if (opts.animate) {
+            this.opacity = 0;
+            this.ease({
+                opacity: 255,
+                duration: 150,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        }
+        this._rebuild();
+    }
+
+    _rebuild() {
+        if (this._closed)
+            return;
+        const windows = this._opts.listWindows();
+        if (windows.length === 0) {
+            this._opts.dock._closePreview();
+            return;
+        }
+        this.destroy_all_children();
+        const {dock, monitor, edge, center, scale} = this._opts;
+        const layout = previewLayout(monitor, edge, {
+            left: dock._stageX,
+            top: dock._stageY,
+            right: dock._stageX + dock.get_width(),
+        }, center, scale, windows.length);
+        this._pages = Math.ceil(windows.length / layout.perPage);
+        this._page = Math.min(this._page, this._pages - 1);
+        this.set_position(layout.x, layout.y);
+        this.set_size(layout.width, layout.height);
+
+        const first = this._page * layout.perPage;
+        const shown = windows.slice(first, first + layout.perPage);
+        if (layout.header > 0) {
+            const label = new St.Label({
+                style_class: 'muelle-preview-count',
+                text: `${first + 1}–${first + shown.length} of ${windows.length}`
+                    + ' · scroll for more',
+            });
+            this.add_child(label);
+            label.set_position(Math.round(layout.pad + 8 * scale),
+                               Math.round(layout.pad));
+        }
+        const focus = global.display.get_focus_window();
+        this._cards = shown.map((window, i) => {
+            const card = this._buildCard(window, layout, window === focus);
+            card.set_position(
+                Math.round(layout.pad + i * (layout.cardW + layout.gap)),
+                Math.round(layout.pad + layout.header));
+            return card;
+        });
+    }
+
+    _buildCard(window, layout, focused) {
+        const {scale} = this._opts;
+        const {cardW, cardH} = layout;
+        const inset = Math.round(PREVIEW_INSET * scale);
+        const caption = Math.round(PREVIEW_CAPTION * scale);
+        const card = new St.Button({
+            style_class: 'muelle-preview-card',
+            button_mask: St.ButtonMask.ONE | St.ButtonMask.TWO,
+        });
+        if (focused)
+            card.add_style_class_name('muelle-preview-focused');
+        // On the stage before the title is measured: St has no style until then.
+        this.add_child(card);
+        card.set_size(cardW, cardH);
+        const body = new St.Widget();
+        body.set_size(cardW, cardH);
+        card.set_child(body);
+
+        const side = Math.round(20 * scale);
+        const title = new St.Label({style_class: 'muelle-preview-title'});
+        body.add_child(title);
+        title.set_width(cardW - side - 4 * inset);
+        const retitle = () => {
+            const text = previewTitle(window, this._names);
+            title.set_text(text);
+            card.accessible_name = text;
+            const [, height] = title.get_preferred_height(-1);
+            title.set_position(2 * inset, Math.round((caption - height) / 2));
+        };
+        window.connectObject('notify::title', retitle, card);
+
+        const picture = this._buildPicture(window,
+            cardW - 2 * inset, cardH - caption - inset);
+        body.add_child(picture);
+        picture.set_position(
+            Math.round((cardW - picture.width) / 2),
+            Math.round(caption + (cardH - caption - inset - picture.height) / 2));
+
+        const close = new St.Button({
+            style_class: 'muelle-preview-close',
+            accessible_name: 'Close window',
+            child: new St.Icon({
+                icon_name: 'window-close-symbolic',
+                icon_size: Math.round(12 * scale),
+            }),
+        });
+        close.set_size(side, side);
+        body.add_child(close);
+        close.set_position(cardW - side - inset,
+                           Math.round((caption - side) / 2));
+        close.connect('clicked', () => this._closeWindow(window));
+
+        card.connect('clicked', (_card, button) => {
+            if (button === Clutter.BUTTON_MIDDLE) {
+                this._closeWindow(window);
+                return;
+            }
+            this._opts.dock._closePreview();
+            // Restores a minimized window and follows it to its workspace.
+            Main.activateWindow(window);
+        });
+        retitle();
+        return card;
+    }
+
+    /** The live picture, fitted into `maxW`x`maxH`. The window actor includes
+     * the client's invisible shadow margins, so the clone is clipped to the
+     * visible frame. A window without an actor shows its app's icon. */
+    _buildPicture(window, maxW, maxH) {
+        const source = window.get_compositor_private();
+        const frame = window.get_frame_rect();
+        if (!source || frame.width <= 0 || frame.height <= 0) {
+            const app = Shell.WindowTracker.get_default().get_window_app(window);
+            const icon = new St.Icon({
+                gicon: app?.get_icon() ?? null,
+                icon_size: Math.round(Math.min(maxW, maxH) / 2),
+            });
+            icon.set_size(icon.icon_size, icon.icon_size);
+            return icon;
+        }
+        const buffer = window.get_buffer_rect();
+        const fit = Math.min(1.0, maxW / frame.width, maxH / frame.height);
+        const clip = new Clutter.Actor({
+            clip_to_allocation: true,
+            width: Math.round(frame.width * fit),
+            height: Math.round(frame.height * fit),
+        });
+        clip.add_child(new Clutter.Clone({
+            source,
+            x: (buffer.x - frame.x) * fit,
+            y: (buffer.y - frame.y) * fit,
+            width: buffer.width * fit,
+            height: buffer.height * fit,
+        }));
+        return clip;
+    }
+
+    /** Asks the window to close; the app may still prompt about unsaved work.
+     * windows-changed rebuilds the panel once the window is gone. */
+    _closeWindow(window) {
+        window.delete(global.get_current_time());
+    }
+
+    _onScroll(actor, event) {
+        const direction = event.get_scroll_direction();
+        const step = [Clutter.ScrollDirection.DOWN,
+            Clutter.ScrollDirection.RIGHT].includes(direction) ? 1
+            : [Clutter.ScrollDirection.UP,
+                Clutter.ScrollDirection.LEFT].includes(direction) ? -1 : 0;
+        const page = Math.min(Math.max(this._page + step, 0), this._pages - 1);
+        if (page !== this._page) {
+            this._page = page;
+            this._rebuild();
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    /** Position check, not enter/leave events: those miss a panel that opens
+     * or resizes under a still pointer. */
+    _pollPointer() {
+        const [px, py] = global.get_pointer();
+        const dock = this._opts.dock;
+        const over = (px >= this.x && px < this.x + this.width
+                && py >= this.y && py < this.y + this.height)
+            || (dock._hover && dock._previewWant === this.entryId);
+        const now = GLib.get_monotonic_time() / 1000;
+        if (over) {
+            this._awaySince = 0;
+        } else if (this._awaySince === 0) {
+            this._awaySince = now;
+        } else if (now - this._awaySince >= PREVIEW_LEAVE_MS) {
+            this._pollId = 0; // returning REMOVE drops the source
+            dock._closePreview();
+            return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+    }
+
+    _stopPoll() {
+        if (this._pollId) {
+            GLib.source_remove(this._pollId);
+            this._pollId = 0;
+        }
+    }
+
+    /** Only the dock calls this (_closePreview), so its state stays true. */
+    close(immediate) {
+        if (this._closed)
+            return;
+        this._closed = true;
+        this._stopPoll();
+        this.remove_all_transitions();
+        if (immediate) {
+            this.destroy();
+            return;
+        }
+        // Fading out, it must not catch clicks meant for what is behind it.
+        this.reactive = false;
+        for (const card of this._cards)
+            card.reactive = false;
+        this.ease({
+            opacity: 0,
+            duration: 100,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => this.destroy(),
+        });
+    }
+});
+
 // --- pins --------------------------------------------------------------------
 
 /** Bare desktop id: Gio ids and hand-written configs carry the `.desktop`
@@ -3331,6 +3766,9 @@ function loadConfig() {
         // mirrors the Windows WindowPreviews::Never behaviour.
         showIndicators: true,
         showLabels: true,
+        // muelle-config window_previews; Windows defaults to 'multiple', this
+        // dock to 'always' (README, Deviations).
+        windowPreviews: WINDOW_PREVIEWS_DEFAULT,
         // DockPosition::default() = Bottom; dock_edge_gap default 8.
         position: 'bottom',
         edgeGap: EDGE_GAP_DEFAULT,
@@ -3370,6 +3808,8 @@ function loadConfig() {
                 ? raw.showIndicators : defaults.showIndicators,
             showLabels: typeof raw.showLabels === 'boolean'
                 ? raw.showLabels : defaults.showLabels,
+            windowPreviews: WINDOW_PREVIEWS.includes(raw.windowPreviews)
+                ? raw.windowPreviews : defaults.windowPreviews,
             position: ['left', 'right', 'bottom'].includes(raw.position)
                 ? raw.position : defaults.position,
             edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
@@ -3664,6 +4104,7 @@ export default class MuelleExtension extends Extension {
             return;
         // The monitor moved; an open stack's anchor is stale, so close it.
         this._dock._closeFolderStack();
+        this._dock._closePreview(true);
         // Re-add so mutter recomputes the strut for the new position.
         Main.layoutManager.removeChrome(this._dock);
         this._placeDock(Main.layoutManager.primaryMonitor);

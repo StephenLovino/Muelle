@@ -119,7 +119,7 @@ const SEED_LIMIT = 10;
 const DEFAULTS = {
     magnify: true, range: 144, stiffness: 16,
     iconSize: 48, magnifiedSize: 64, density: 'normal',
-    showIndicators: true, showLabels: true,
+    showIndicators: true, showLabels: true, windowPreviews: 'always',
     // muelle-config DockPosition::default() = Bottom; dock_edge_gap 0..32, 8.
     position: 'bottom', edgeGap: 8,
     // muelle-config auto_hide defaults to false; DockAutoHideSpeed::default()
@@ -132,6 +132,8 @@ const DENSITIES = ['compact', 'normal', 'spacious'];
 const DENSITY_LABELS = ['Compact', 'Normal', 'Spacious'];
 const POSITIONS = ['bottom', 'left', 'right'];
 const POSITION_LABELS = ['Bottom', 'Left', 'Right'];
+const PREVIEWS = ['always', 'multiple', 'never'];
+const PREVIEW_LABELS = ['Always', 'Only with several windows', 'Never'];
 const SPEEDS = ['smooth', 'normal', 'fast'];
 const SPEED_LABELS = ['Smooth', 'Normal', 'Fast'];
 const ICON_SIZE_MIN = 24;
@@ -182,6 +184,8 @@ function loadConfig() {
             ? raw.showIndicators : DEFAULTS.showIndicators,
         showLabels: typeof raw.showLabels === 'boolean'
             ? raw.showLabels : DEFAULTS.showLabels,
+        windowPreviews: PREVIEWS.includes(raw.windowPreviews)
+            ? raw.windowPreviews : DEFAULTS.windowPreviews,
         position: POSITIONS.includes(raw.position)
             ? raw.position : DEFAULTS.position,
         edgeGap: clampInt(raw.edgeGap, EDGE_GAP_MIN, EDGE_GAP_MAX,
@@ -472,6 +476,20 @@ export default class MuellePreferences extends ExtensionPreferences {
             save();
         });
         behavior.add(labelsRow);
+
+        // muelle-config window_previews.
+        const previewsRow = new Adw.ComboRow({
+            title: 'Window previews on hover',
+            subtitle: 'Live pictures of the app\'s open windows; '
+                + 'click one to switch to it.',
+            model: Gtk.StringList.new(PREVIEW_LABELS),
+        });
+        previewsRow.set_selected(PREVIEWS.indexOf(cfg.windowPreviews));
+        previewsRow.connect('notify::selected', () => {
+            cfg.windowPreviews = PREVIEWS[previewsRow.get_selected()];
+            save();
+        });
+        behavior.add(previewsRow);
 
         const motion = new Adw.PreferencesGroup({
             title: 'Motion',
